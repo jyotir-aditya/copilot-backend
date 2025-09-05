@@ -1,0 +1,12 @@
+# Copy this file to .dev.vars and fill in your values for local development.
+# Wrangler will load .dev.vars when you run `npm run dev`.
+# This file is ignored by git (see .gitignore).
+
+# Supabase project URL (https://<project-ref>.supabase.co)
+SUPABASE_URL="https://YOUR_PROJECT_REF.supabase.co"
+
+# Supabase anon public key (Settings -> API -> Project API keys)
+SUPABASE_ANON_KEY="YOUR_SUPABASE_ANON_KEY"
+
+# Google Gemini API Key (https://aistudio.google.com/app/apikey)
+GEMINI_API_KEY="YOUR_GEMINI_API_KEY"
