@@ -33,7 +33,7 @@ No-context mode:
     responseMimeType: "text/plain",
   } as const;
 
-  // You can change to gemini-1.5-pro for deeper reasoning if needed.
+  // You can change to gemini-2.0-flash-lite for deeper reasoning if needed.
   return client.getGenerativeModel({
     model: "gemini-2.0-flash-lite",
     systemInstruction,
@@ -100,7 +100,7 @@ export async function generateText(env: CloudflareBindings, prompt: string) {
   });
   const text = result.response.text();
   const processing_time = Date.now() - start;
-  return { text, processing_time, model: "gemini-1.5-flash" };
+  return { text, processing_time, model: "gemini-2.0-flash-lite" };
 }
 
 export async function streamText(
@@ -133,7 +133,7 @@ export async function streamText(
         await onChunk(text);
       }
     }
-    await onMetadata({ model: "gemini-1.5-flash", tokens, usage: undefined });
+    await onMetadata({ model: "gemini-2.0-flash-lite", tokens, usage: undefined });
     const processing_time = Date.now() - start;
     return { processing_time };
   } catch (e: any) {

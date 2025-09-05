@@ -54,8 +54,25 @@ export interface StreamError {
 }
 
 // Environment bindings for Cloudflare Workers / Wrangler
+export type KVNamespaceBinding = {
+  get(key: string): Promise<string | null>;
+  put(
+    key: string,
+    value: string,
+    options?: { expirationTtl?: number; expiration?: number }
+  ): Promise<void>;
+  delete(key: string): Promise<void>;
+};
+
 export interface CloudflareBindings {
   SUPABASE_URL: string;
   SUPABASE_ANON_KEY: string;
+  SUPABASE_SERVICE_ROLE_KEY: string;
+  // Optional; needed only if Supabase issues HS256 tokens for your project
+  SUPABASE_JWT_SECRET?: string;
   GEMINI_API_KEY: string;
+  // KV namespace for daily usage tracking (configure in wrangler.jsonc)
+  USAGE_KV?: KVNamespaceBinding;
+  // Allow default binding name too (wrangler.jsonc binding: "KV")
+  KV?: KVNamespaceBinding;
 }

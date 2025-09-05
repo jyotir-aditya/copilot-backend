@@ -2,10 +2,17 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "backend",
   "main": "src/index.ts",
-  "compatibility_date": "2025-09-04"
+  "compatibility_date": "2025-09-04",
   // "compatibility_flags": [
   //   "nodejs_compat"
   // ],
+  "kv_namespaces": [
+    {
+      "binding": "KV",
+      // Replace with your KV namespace id when deploying; Wrangler dev can work without id
+      "id": "4961e04825e54e44a5d272ed5fef9427"
+    }
+  ]
   // Environment vars are provided at deploy/runtime. For local dev, set in .dev.vars
   // See: https://developers.cloudflare.com/workers/configuration/environment-variables/
   // "vars": {
