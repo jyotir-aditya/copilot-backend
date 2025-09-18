@@ -12,7 +12,11 @@
       // Replace with your KV namespace id when deploying; Wrangler dev can work without id
       "id": "4961e04825e54e44a5d272ed5fef9427"
     }
-  ]
+  ],
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1
+  }
   // Environment vars are provided at deploy/runtime. For local dev, set in .dev.vars
   // See: https://developers.cloudflare.com/workers/configuration/environment-variables/
   // "vars": {
