@@ -29,6 +29,12 @@ import {
   savePersonalMemory,
   shouldSummarizeThread,
 } from "../services/memory";
+// Added lifecycle functions
+import {
+  listActiveThreads,
+  archiveThread,
+  restoreThread,
+} from "../services/memory";
 import { estimateTokens } from "../services/embedding";
 import { detectTask } from "../services/taskDetection";
 
@@ -494,10 +500,10 @@ memory.post("/query/stream", authJwt(), async (c) => {
     taskType: taskDetection.task,
   });
 
-  console.log("🤖 Final prompt for AI (streaming):", {
+  console.log("🤖 Final prompt for AI (streaming):", JSON.stringify({
     promptLength: fullPrompt.length,
     promptPreview: fullPrompt.substring(0, 300) + "...",
-  });
+  }));
 
   const started = Date.now();
   return honoStream(c, async (s) => {
@@ -620,6 +626,86 @@ memory.post("/threads/:threadId/history", authJwt(), async (c) => {
         error: error instanceof Error ? error.message : "Unknown error",
       },
       500
+    );
+  }
+});
+
+// GET /api/threads - list active (non-archived) threads
+memory.get("/threads", authJwt(), async (c) => {
+  const userId = c.get("userId");
+  try {
+    const threads = await listActiveThreads(c.env, userId, 100);
+    return c.json({ status: "success", threads });
+  } catch (error) {
+    console.log("Error listing active threads:", error);
+    return c.json(
+      {
+        status: "error",
+        error: error instanceof Error ? error.message : "Unknown error",
+      },
+      400
+    );
+  }
+});
+
+// DELETE /api/threads/:threadId - archive a thread
+memory.delete("/threads/:threadId", authJwt(), async (c) => {
+  const userId = c.get("userId");
+  const threadId = c.req.param("threadId");
+  try {
+    const result = await archiveThread(c.env, threadId, userId);
+    await logEvent(c.env, userId, "thread_archived", {
+      threadId,
+      already: result.already,
+    });
+    return c.json({
+      status: "success",
+      threadId: result.threadId,
+      archived: true,
+      already: result.already,
+    });
+  } catch (error) {
+    await logEvent(c.env, userId, "thread_archive_error", {
+      threadId,
+      error: error instanceof Error ? error.message : "Unknown error",
+    });
+    return c.json(
+      {
+        status: "error",
+        error: error instanceof Error ? error.message : "Unknown error",
+      },
+      400
+    );
+  }
+});
+
+// POST /api/threads/:threadId/restore - restore archived thread
+memory.post("/threads/:threadId/restore", authJwt(), async (c) => {
+  const userId = c.get("userId");
+  const threadId = c.req.param("threadId");
+  try {
+    const result = await restoreThread(c.env, threadId, userId);
+    await logEvent(c.env, userId, "thread_restored", {
+      threadId,
+      restored: result.restored,
+    });
+    return c.json({
+      status: "success",
+      threadId: result.threadId,
+      active: true,
+      restored: result.restored,
+    });
+  } catch (error) {
+    await logEvent(c.env, userId, "thread_restore_error", {
+      threadId,
+      error: error instanceof Error ? error.message : "Unknown error",
+    });
+    return c.json(
+      {
+        status: "error",
+        error: error instanceof Error ? error.message : "Unknown error",
+      },
+      400
     );
   }
 });

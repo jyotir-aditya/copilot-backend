@@ -139,6 +139,71 @@ while (true) {
 }
 ```
 
+### 6. **GET `/api/threads`** - List Active Threads
+
+Returns non-archived threads (recent first).
+
+**Response:**
+
+```json
+{
+  "status": "success",
+  "threads": [
+    { "id": "thread_123", "title": "Thread 123", "archived_at": null }
+  ]
+}
+```
+
+### 7. **DELETE `/api/threads/{threadId}`** - Archive a Thread
+
+Soft-deletes (archives) the thread. Archived threads are excluded from queries and history retrieval until restored.
+
+**Response:**
+
+```json
+{
+  "status": "success",
+  "threadId": "thread_123",
+  "archived": true,
+  "already": false
+}
+```
+
+If already archived:
+
+```json
+{
+  "status": "success",
+  "threadId": "thread_123",
+  "archived": true,
+  "already": true
+}
+```
+
+### 8. **POST `/api/threads/{threadId}/restore`** - Restore Archived Thread
+
+**Response:**
+
+```json
+{
+  "status": "success",
+  "threadId": "thread_123",
+  "active": true,
+  "restored": true
+}
+```
+
+If it was not archived:
+
+```json
+{
+  "status": "success",
+  "threadId": "thread_123",
+  "active": true,
+  "restored": false
+}
+```
+
 ## 🧠 Intelligent Context & Task-Aware Generation (New)
 
 ### Overview
@@ -460,6 +525,10 @@ The system will log which provider is being used and show API key status in the 
 - Use consistent thread ID format
 - Threads auto-created on first use
 - Store thread IDs for conversation continuity
+- Use archive instead of hard delete for safe removal
+- Archived threads can be restored within retention window (default 30 days)
+- Purge task permanently removes archived threads after retention
+- First meaningful user message automatically replaces placeholder title (e.g. "Thread xyz") with a concise title derived from that message (up to ~80 chars)
 
 ### 2. **Page Content**
 
@@ -525,6 +594,63 @@ curl -X POST "https://your-backend.workers.dev/api/resync" \
     ]
   }'
 ```
+
+### Test Archive / Restore
+
+```bash
+# Archive
+curl -X DELETE "https://your-backend.workers.dev/api/threads/test_thread_123" \
+  -H "Authorization: Bearer YOUR_JWT_TOKEN"
+
+# Restore
+curl -X POST "https://your-backend.workers.dev/api/threads/test_thread_123/restore" \
+  -H "Authorization: Bearer YOUR_JWT_TOKEN"
+
+# List active
+curl -X GET "https://your-backend.workers.dev/api/threads" \
+  -H "Authorization: Bearer YOUR_JWT_TOKEN"
+```
+
+## 🗂️ Thread Lifecycle
+
+State machine:
+
+`active` → (archive) → `archived` → (purge after retention) → `deleted`
+`archived` → (restore) → `active`
+
+### Archive
+
+- Sets `archived_at` timestamp on `threads` row
+- Thread excluded from: query, streaming, history retrieval
+- If no summaries exist, creates heuristic summary of last interactions for future reference
+
+### Restore
+
+- Clears `archived_at`
+- Thread usable immediately
+
+### Purge
+
+- Background worker calls `purgeArchivedThreads(retentionDays=30)`
+- Deletes permanently any thread with `archived_at < now - retentionDays`
+- (Optional future enhancement: cascade delete related summaries/ interactions if desired)
+
+### Rationale
+
+- Soft deletion prevents accidental data loss
+- Heuristic archive summary preserves conversational gist while enabling interaction cleanup later
+
+### Client Recommendations
+
+- Do not show archived threads in primary UI list (API already filters)
+- Provide "Recently archived" view if needed by storing last lists client-side or adding a dedicated endpoint (future)
+- Handle error message `"Thread is archived. Restore before using."` by prompting user to restore
+
+### Extension Ideas
+
+- Add `/api/threads?include=archived` filter
+- Add `PATCH /api/threads/{id}` to rename/archive in one call
+- Add cascade option to purge related embeddings
 
 ## 🎉 You're Ready!
 

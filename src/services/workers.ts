@@ -1,7 +1,11 @@
 import { createClient } from "@supabase/supabase-js";
 import type { CloudflareBindings } from "../types";
 import { generateEmbedding } from "./embedding";
-import { createThreadSummary, savePersonalMemory } from "./memory";
+import {
+  createThreadSummary,
+  savePersonalMemory,
+  purgeArchivedThreads,
+} from "./memory";
 import { generateText } from "./gemini";
 
 export interface SummarizationJob {
@@ -371,6 +375,20 @@ export async function runMaintenanceWorkers(
           );
         }
       }
+    }
+
+    // Purge archived threads past retention window (30 days)
+    try {
+      const purgeResult = await purgeArchivedThreads(env, 30);
+      if (purgeResult.purged > 0) {
+        console.log(
+          `Purged ${purgeResult.purged} archived threads older than ${purgeResult.retentionDays} days`
+        );
+      } else {
+        console.log("No archived threads eligible for purge");
+      }
+    } catch (e) {
+      console.error("Failed to purge archived threads", e);
     }
 
     console.log("Maintenance workers completed successfully");

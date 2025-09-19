@@ -29,6 +29,94 @@ export interface SaveInteractionOptions {
   tokensEst?: number;
 }
 
+// ---------------------------------------------
+// Thread title generation helpers
+// ---------------------------------------------
+function generateThreadTitleFromContent(raw: string): string {
+  if (!raw) return "Conversation";
+  // Use first line / sentence
+  let text = raw.replace(/\s+/g, " ").trim();
+  // Prefer first sentence boundary
+  const sentenceMatch = text.match(/(.{10,160}?[\.\?\!])\s/);
+  if (sentenceMatch) {
+    text = sentenceMatch[1];
+  } else {
+    text = text.slice(0, 160);
+  }
+  // Remove leading filler words
+  text = text.replace(/^((hey|hi|hello|ok|so|well|umm)[,\s]+)+/i, "");
+  // Question shaping
+  if (text.length > 0 && !/[\.\?\!]$/.test(text)) {
+    // If it started like a question word, add ?
+    if (/^(what|why|how|when|where|who|should|can|is|are|does)\b/i.test(text)) {
+      text += "?";
+    }
+  }
+  // Title case lite (keep short words lowercase)
+  const lowerWords = new Set([
+    "a",
+    "an",
+    "the",
+    "and",
+    "or",
+    "but",
+    "for",
+    "nor",
+    "on",
+    "in",
+    "with",
+    "to",
+    "of",
+    "at",
+    "by",
+  ]);
+  text = text
+    .split(" ")
+    .map((w, i) => {
+      const lw = w.toLowerCase();
+      if (i !== 0 && lowerWords.has(lw)) return lw;
+      return w.charAt(0).toUpperCase() + w.slice(1);
+    })
+    .join(" ");
+  // Truncate
+  if (text.length > 80)
+    text = text.slice(0, 77).replace(/[\s,;]+\S*$/, "") + "…";
+  return text || "Conversation";
+}
+
+async function updateThreadTitleIfNeeded(
+  env: CloudflareBindings,
+  threadId: string,
+  userContent: string
+) {
+  const supabase = createClient(
+    env.SUPABASE_URL,
+    env.SUPABASE_SERVICE_ROLE_KEY,
+    { auth: { persistSession: false } }
+  );
+  // Fetch thread + interaction count
+  const { data: thread } = await supabase
+    .from("threads")
+    .select("id, title")
+    .eq("id", threadId)
+    .maybeSingle();
+  if (!thread) return;
+  const placeholderPattern = /^(Thread\s|thread_|Untitled|Conversation)/i;
+  if (!placeholderPattern.test(thread.title || "")) return; // Already meaningful
+  // Count interactions (exclude this one? we can allow <=2 to still rename)
+  const { count } = await supabase
+    .from("interactions")
+    .select("id", { count: "exact", head: true })
+    .eq("thread_id", threadId);
+  if ((count || 0) > 6) return; // Too late to rename silently
+  const newTitle = generateThreadTitleFromContent(userContent);
+  if (!newTitle || newTitle === thread.title) return;
+  await supabase
+    .from("threads")
+    .update({ title: newTitle, last_active_at: new Date().toISOString() })
+    .eq("id", threadId);
+}
+
 export interface IndexPageOptions {
   url: string;
   content: string;
@@ -47,6 +135,148 @@ export interface RetrievalOptions {
   maxPersonalMemories?: number;
   similarityThreshold?: number;
   personalMemoryThreshold?: number;
+}
+
+// =============================
+// Thread lifecycle / archival API
+// =============================
+export async function listActiveThreads(
+  env: CloudflareBindings,
+  userId: string,
+  limit: number = 50
+): Promise<Thread[]> {
+  const supabase = createClient(
+    env.SUPABASE_URL,
+    env.SUPABASE_SERVICE_ROLE_KEY,
+    { auth: { persistSession: false } }
+  );
+  const { data, error } = await supabase
+    .from("threads")
+    .select("*")
+    .eq("user_id", userId)
+    .is("archived_at", null)
+    .order("last_active_at", { ascending: false })
+    .limit(limit);
+  if (error) throw new Error(`Failed to list threads: ${error.message}`);
+  return (data || []) as Thread[];
+}
+
+export async function archiveThread(
+  env: CloudflareBindings,
+  threadId: string,
+  userId: string
+): Promise<{ status: string; threadId: string; already: boolean }> {
+  const supabase = createClient(
+    env.SUPABASE_URL,
+    env.SUPABASE_SERVICE_ROLE_KEY,
+    { auth: { persistSession: false } }
+  );
+  const { data: thread, error } = await supabase
+    .from("threads")
+    .select("*")
+    .eq("id", threadId)
+    .eq("user_id", userId)
+    .single();
+  if (error || !thread) throw new Error("Thread not found");
+  if (thread.archived_at) {
+    return { status: "archived", threadId, already: true };
+  }
+
+  // If no summaries exist, create a lightweight summary from recent interactions
+  const { count: existingSummaryCount } = await supabase
+    .from("thread_summaries")
+    .select("id", { count: "exact", head: true })
+    .eq("thread_id", threadId);
+  if (!existingSummaryCount || existingSummaryCount === 0) {
+    const { data: recentInteractions } = await supabase
+      .from("interactions")
+      .select("role, content")
+      .eq("thread_id", threadId)
+      .eq("archived", false)
+      .order("created_at", { ascending: true })
+      .limit(12);
+    if (recentInteractions && recentInteractions.length > 0) {
+      const summarySnippet = recentInteractions
+        .slice(-8)
+        .map((i: any) => `${i.role}: ${i.content.slice(0, 140)}`)
+        .join("\n");
+      try {
+        await supabase.from("thread_summaries").insert({
+          thread_id: threadId,
+          summary: `Archive summary (heuristic)\n${summarySnippet}`,
+        });
+      } catch (e) {
+        console.warn("Failed to insert archive summary", e);
+      }
+    }
+  }
+
+  const { error: updErr } = await supabase
+    .from("threads")
+    .update({ archived_at: new Date().toISOString() })
+    .eq("id", threadId)
+    .eq("user_id", userId);
+  if (updErr) throw new Error(`Failed to archive thread: ${updErr.message}`);
+  return { status: "archived", threadId, already: false };
+}
+
+export async function restoreThread(
+  env: CloudflareBindings,
+  threadId: string,
+  userId: string
+): Promise<{ status: string; threadId: string; restored: boolean }> {
+  const supabase = createClient(
+    env.SUPABASE_URL,
+    env.SUPABASE_SERVICE_ROLE_KEY,
+    { auth: { persistSession: false } }
+  );
+  const { data: thread, error } = await supabase
+    .from("threads")
+    .select("*")
+    .eq("id", threadId)
+    .eq("user_id", userId)
+    .single();
+  if (error || !thread) throw new Error("Thread not found");
+  if (!thread.archived_at)
+    return { status: "active", threadId, restored: false };
+  const { error: updErr } = await supabase
+    .from("threads")
+    .update({ archived_at: null })
+    .eq("id", threadId)
+    .eq("user_id", userId);
+  if (updErr) throw new Error(`Failed to restore thread: ${updErr.message}`);
+  return { status: "active", threadId, restored: true };
+}
+
+export async function purgeArchivedThreads(
+  env: CloudflareBindings,
+  retentionDays: number = 30
+): Promise<{ purged: number; retentionDays: number }> {
+  const supabase = createClient(
+    env.SUPABASE_URL,
+    env.SUPABASE_SERVICE_ROLE_KEY,
+    { auth: { persistSession: false } }
+  );
+  const cutoff = new Date();
+  cutoff.setDate(cutoff.getDate() - retentionDays);
+  const cutoffIso = cutoff.toISOString();
+  const { data: oldThreads, error } = await supabase
+    .from("threads")
+    .select("id")
+    .lt("archived_at", cutoffIso)
+    .not("archived_at", "is", null);
+  if (error)
+    throw new Error(`Failed to find archived threads: ${error.message}`);
+  if (!oldThreads || oldThreads.length === 0)
+    return { purged: 0, retentionDays };
+  const ids = oldThreads.map((t: any) => t.id);
+  const { error: delErr } = await supabase
+    .from("threads")
+    .delete()
+    .in("id", ids);
+  if (delErr)
+    throw new Error(`Failed to purge archived threads: ${delErr.message}`);
+  return { purged: ids.length, retentionDays };
 }
 
 /**
@@ -92,33 +322,35 @@ export async function getOrCreateThread(
   const supabase = createClient(
     env.SUPABASE_URL,
     env.SUPABASE_SERVICE_ROLE_KEY,
-    {
-      auth: { persistSession: false },
-    }
+    { auth: { persistSession: false } }
   );
-
-  // Try to get existing thread
   const { data, error } = await supabase
     .from("threads")
-    .select()
+    .select("*")
     .eq("id", threadId)
     .eq("user_id", userId)
-    .single();
-
-  if (!error && data) {
+    .maybeSingle();
+  if (data) {
+    if (data.archived_at) {
+      throw new Error("Thread is archived. Restore before using.");
+    }
     return data as Thread;
   }
-
-  // Thread doesn't exist, create it
-  if (error?.code === "PGRST116") {
-    return await createThread(env, {
-      threadId,
-      userId,
-      title: `Thread ${threadId.split("_").slice(-1)[0]}`, // Use last part of thread ID
-    });
+  if (error && error.code !== "PGRST116") {
+    throw new Error(`Failed to get thread: ${error.message}`);
   }
-
-  throw new Error(`Failed to get thread: ${error?.message || "Unknown error"}`);
+  const { data: created, error: createErr } = await supabase
+    .from("threads")
+    .insert({
+      id: threadId,
+      user_id: userId,
+      title: `Thread ${threadId.split("_").slice(-1)[0]}`,
+    })
+    .select()
+    .single();
+  if (createErr)
+    throw new Error(`Failed to create thread: ${createErr.message}`);
+  return created as Thread;
 }
 
 /**
@@ -132,24 +364,20 @@ export async function getThread(
   const supabase = createClient(
     env.SUPABASE_URL,
     env.SUPABASE_SERVICE_ROLE_KEY,
-    {
-      auth: { persistSession: false },
-    }
+    { auth: { persistSession: false } }
   );
-
   const { data, error } = await supabase
     .from("threads")
-    .select()
+    .select("*")
     .eq("id", threadId)
     .eq("user_id", userId)
-    .single();
-
+    .is("archived_at", null)
+    .maybeSingle();
   if (error) {
-    if (error.code === "PGRST116") return null; // Not found
+    if (error.code === "PGRST116") return null;
     throw new Error(`Failed to get thread: ${error.message}`);
   }
-
-  return data as Thread;
+  return (data || null) as Thread | null;
 }
 
 /**
@@ -182,6 +410,23 @@ export async function saveInteraction(
     throw new Error(`Failed to save interaction: ${error.message}`);
   }
 
+  // Always bump last_active_at
+  try {
+    await supabase
+      .from("threads")
+      .update({ last_active_at: new Date().toISOString() })
+      .eq("id", options.threadId);
+  } catch (e) {
+    console.warn("Failed to update last_active_at", e);
+  }
+
+  // Attempt auto-title generation on early user messages
+  if (options.role === "user") {
+    updateThreadTitleIfNeeded(env, options.threadId, options.content).catch(
+      (e) => console.warn("Auto title generation failed", e)
+    );
+  }
+
   return data as Interaction;
 }
 
@@ -197,27 +442,25 @@ export async function getThreadHistory(
   const supabase = createClient(
     env.SUPABASE_URL,
     env.SUPABASE_SERVICE_ROLE_KEY,
-    {
-      auth: { persistSession: false },
-    }
+    { auth: { persistSession: false } }
   );
-
-  // Get or create thread (this ensures thread exists)
-  const thread = await getOrCreateThread(env, threadId, userId);
-
+  const { data: thread, error: tErr } = await supabase
+    .from("threads")
+    .select("id, archived_at")
+    .eq("id", threadId)
+    .eq("user_id", userId)
+    .single();
+  if (tErr || !thread) throw new Error("Thread not found");
+  if (thread.archived_at) throw new Error("Thread is archived");
   const { data, error } = await supabase
     .from("interactions")
-    .select()
+    .select("*")
     .eq("thread_id", threadId)
-    .eq("archived", false) // Only get non-archived interactions
+    .eq("archived", false)
     .order("created_at", { ascending: false })
     .limit(limit);
-
-  if (error) {
-    throw new Error(`Failed to get thread history: ${error.message}`);
-  }
-
-  return (data as Interaction[]).reverse(); // Return in chronological order
+  if (error) throw new Error(`Failed to get thread history: ${error.message}`);
+  return (data as Interaction[]).reverse();
 }
 
 /**
