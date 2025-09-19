@@ -53,6 +53,117 @@ export interface StreamError {
   code: string;
 }
 
+// Memory & RAG Types
+export interface QueryPayload {
+  query: string;
+  threadId?: string;
+  model?: string;
+  pages?: PageReference[];
+}
+
+export interface PageReference {
+  url: string;
+  data?: string;
+  hash?: string;
+  embedded?: boolean;
+}
+
+export interface QueryResponse {
+  status: "success" | "resync_required" | "error";
+  response?: string;
+  missingPages?: string[];
+  error?: string;
+  threadId?: string;
+}
+
+export interface ThreadHistoryResponse {
+  messages: ThreadMessage[];
+}
+
+export interface ThreadMessage {
+  id: string;
+  type: "user" | "assistant" | "system";
+  content: string;
+  timestamp: string;
+}
+
+export interface IndexPagePayload {
+  url: string;
+  data: string;
+  hash: string;
+}
+
+export interface IndexPageResponse {
+  success: boolean;
+  pageId?: string;
+  error?: string;
+}
+
+// Database Entity Types
+export interface Thread {
+  id: string;
+  user_id: string;
+  title?: string;
+  created_at: string;
+  last_active_at: string;
+}
+
+export interface Interaction {
+  id: string;
+  thread_id: string;
+  role: "user" | "assistant" | "system";
+  content: string;
+  tokens_est?: number;
+  archived: boolean;
+  created_at: string;
+}
+
+export interface Page {
+  id: string;
+  url: string;
+  hash: string;
+  title?: string;
+  last_verified: string;
+  created_at: string;
+}
+
+export interface PageChunk {
+  id: string;
+  page_id: string;
+  chunk_index: number;
+  content: string;
+  start_offset?: number;
+  end_offset?: number;
+  xpath?: string;
+  embedding: number[];
+  created_at: string;
+}
+
+export interface ThreadSummary {
+  id: string;
+  thread_id: string;
+  summary: string;
+  embedding: number[];
+  created_at: string;
+}
+
+export interface PersonalMemory {
+  id: string;
+  user_id: string;
+  content: string;
+  category: "preference" | "fact" | "habit" | "note";
+  embedding: number[];
+  first_seen: string;
+  last_seen: string;
+}
+
+export interface RetrievalContext {
+  interactions: Interaction[];
+  pageChunks: (PageChunk & { page: Page })[];
+  threadSummaries: ThreadSummary[];
+  personalMemories: PersonalMemory[];
+}
+
 // Environment bindings for Cloudflare Workers / Wrangler
 export type KVNamespaceBinding = {
   get(key: string): Promise<string | null>;
@@ -71,6 +182,8 @@ export interface CloudflareBindings {
   // Optional; needed only if Supabase issues HS256 tokens for your project
   SUPABASE_JWT_SECRET?: string;
   GEMINI_API_KEY: string;
+  OPENAI_API_KEY: string;
+  VOYAGE_API_KEY?: string;
   // KV namespace for daily usage tracking (configure in wrangler.jsonc)
   USAGE_KV?: KVNamespaceBinding;
   // Allow default binding name too (wrangler.jsonc binding: "KV")

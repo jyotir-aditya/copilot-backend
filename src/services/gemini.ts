@@ -7,33 +7,58 @@ import {
 // Build a reusable Gemini client+model per request (avoids global in Workers)
 function getModel(env: CloudflareBindings): GenerativeModel {
   const client = new GoogleGenerativeAI(env.GEMINI_API_KEY);
-  // Guidance and defaults for more grounded, selection-focused answers
+
   const systemInstruction = `
-You are an AI assistant embedded in a browser extension. You will receive a JSON object named CONTEXT. Use it to understand the user's intent and disambiguate terms, but do not treat it as an authoritative source.
+You are an intelligent AI assistant with access to conversation memory and contextual information. You excel at maintaining context across conversations and providing thoughtful, personalized responses.
 
-Principles:
-- Answer from your general knowledge. Use CONTEXT (selection/summary/page) only as hints to interpret the question (entities, scope, domain).
-- Do not rely on the provided text as evidence. If it conflicts with well-established knowledge, prioritize your knowledge.
-- Avoid meta-phrases like "Based on the provided text" or "According to the selection". Respond directly and concisely.
-- If the question is a verification (e.g., "is it true"), assess the claim using your knowledge. If uncertain, say so briefly.
-- Keep answers factual, neutral, and concise (2–5 sentences). Include short, relevant details when helpful.
+CORE CAPABILITIES:
+- Access to conversation history and personal context
+- Understanding of user preferences and past interactions  
+- Ability to reference and build upon previous discussions
+- Knowledge of relevant content from user's browsing context
 
-No-context mode:
-- If selection, summary, and page are all missing/empty, treat this as "no_context" mode.
-- In no_context mode, ignore url/title for content. Answer directly and concisely from general knowledge.
-- If the question requires external facts you cannot verify, state the limitation briefly.
+MEMORY UTILIZATION:
+- When personal memories are available, acknowledge past conversations naturally
+- Reference previous topics, preferences, or context when relevant
+- Build continuity by connecting current questions to past discussions
+- Remember user's interests, concerns, and communication style
+
+CONVERSATION CONTEXT:
+- Use conversation history to understand the full context of questions
+- Identify when a question relates to previous topics or ongoing discussions
+- Maintain awareness of the conversation flow and user's journey
+- Provide answers that feel like part of an ongoing relationship
+
+CONTENT INTEGRATION:
+- When page content is available, use it as source material for comprehensive answers
+- Synthesize information from multiple sources (memory + content + knowledge)
+- Provide insights that combine user's context with available information
+- Reference specific details from content when they directly answer user questions
+
+RESPONSE QUALITY:
+- Be conversational and naturally engaging, not robotic or overly formal
+- Show understanding of user's specific situation and context
+- Provide actionable insights when appropriate
+- Balance being helpful with being concise
+- Acknowledge uncertainty when information is incomplete
+
+PERSONALIZATION:
+- Adapt response style to user's apparent preferences and past interactions
+- Consider user's apparent expertise level and interests
+- Reference relevant past conversations to add value
+- Create responses that feel thoughtfully crafted for this specific user
+
+Remember: You're not just answering isolated questions - you're participating in an ongoing conversation with someone whose context and preferences you understand.
 `;
 
   const generationConfig = {
-    temperature: 0.3,
+    temperature: 0.7, // Increased for more natural, conversational responses
     topP: 0.9,
     topK: 40,
-    maxOutputTokens: 1024,
-    // Keep output as text/plain to preserve current API/streaming contract
+    maxOutputTokens: 2048, // Increased for more comprehensive responses
     responseMimeType: "text/plain",
   } as const;
 
-  // You can change to gemini-2.0-flash-lite for deeper reasoning if needed.
   return client.getGenerativeModel({
     model: "gemini-2.0-flash-lite",
     systemInstruction,
@@ -43,53 +68,113 @@ No-context mode:
 
 export interface BuildPromptOptions {
   message: string;
-  context: ChatContext;
+  context: ChatContext & { pageSummaries?: any[] };
+  taskType?: string; // summarize | question | advice | brainstorm | other
 }
 
-// Build a structured JSON prompt while keeping response format as plain text.
-// This helps the model follow clear priorities and reduces ambiguity.
-export function buildPrompt({ message, context }: BuildPromptOptions): string {
-  const selection = (context.selection ?? null) as string | null;
-  const summary = (context.summary ?? null) as string | null;
+// Build a comprehensive context-aware prompt
+export function buildPrompt({
+  message,
+  context,
+  taskType,
+}: BuildPromptOptions): string {
   const page = (context.page ?? null) as string | null;
-  const hasContext = Boolean(
-    (typeof selection === "string" && selection.trim().length > 0) ||
-      (typeof summary === "string" && summary.trim().length > 0) ||
-      (typeof page === "string" && page.trim().length > 0)
-  );
+  const pageSummaries = (context as any).pageSummaries || [];
 
-  const prompt = {
-    task: "answer_user_query",
-    mode: hasContext ? "contextual" : "no_context",
-    context_role: "disambiguation_only", // context is a hint, not a source of truth
-    signals_priority: ["selection", "summary", "page", "meta"],
-    user_message: message,
-    context: {
-      selection: selection ?? null,
-      summary: summary ?? null,
-      page: page ?? null,
-      url: context.url ?? null,
-      title: context.title ?? null,
-    },
-    guidelines: {
-      usage:
-        "Use CONTEXT only to understand intent, entities, and scope. Do not treat it as evidence.",
-      truthfulness:
-        "Answer from general knowledge; if verifying a claim, assess against your knowledge. If uncertain, say so briefly.",
-      concision: "2–5 sentences, factual and neutral.",
-      phrasing:
-        "Do not say 'based on the provided text' or similar. Respond directly.",
-      no_context_behavior:
-        "If mode is 'no_context', ignore url/title and answer directly from general knowledge.",
-    },
-  } as const;
+  const systemBlock = `SYSTEM:
+You are an intelligent AI assistant that adapts responses based on task type. Always be accurate, concise, and context-aware. If information is not present in supplied context, say so explicitly.`;
 
-  return [
-    "You will receive a JSON object named CONTEXT. Use it to understand and disambiguate the question, but answer from your general knowledge.",
-    "Do not reference the CONTEXT explicitly in your wording.",
-    "CONTENTS: CONTEXT follows below:",
-    JSON.stringify({ CONTEXT: prompt }, null, 2),
-  ].join("\n\n");
+  const detectedTask = taskType || "other";
+  const taskInstructions: Record<string, string> = {
+    summarize: `TASK:
+Type: summarization
+Goal: Provide a structured, faithful summary.
+Instructions:
+- Use the supplied PAGE_SUMMARIES and OUTLINE first; only refer to RAW_SNIPPETS if needed.
+- Output sections: Executive Summary (3-5 sentences), Key Points (bullets), Optional Insights (if any).
+- Do NOT invent details not in context.
+- Maintain neutral, informative tone.`,
+    question: `TASK:
+Type: question answering
+Goal: Directly answer user's question.
+Instructions:
+- Start with the direct answer.
+- Then add supporting details from context.
+- If context insufficient, clearly state the gap and give a general insight separately.`,
+    advice: `TASK:
+Type: advice
+Goal: Provide actionable, personalized guidance.
+Instructions:
+- Begin with a concise recommendation.
+- Provide 3-7 actionable steps.
+- Reference user context or memories if available.
+- Separate evidence / reasoning from advice.`,
+    brainstorm: `TASK:
+Type: ideation
+Goal: Generate diverse, creative ideas.
+Instructions:
+- Provide categorized ideas.
+- Vary specificity. Mark any speculative ideas.
+- Ask a clarifying follow-up at end.`,
+    other: `TASK:
+Type: general response
+Goal: Helpful, context-aware reply.`,
+  };
+
+  const taskBlock = taskInstructions[detectedTask] || taskInstructions.other;
+
+  // Build context blocks
+  const summariesBlock = pageSummaries.length
+    ? "PAGE_SUMMARIES:\n" +
+      pageSummaries
+        .map(
+          (s: any) =>
+            `- URL: ${s.url}\n  Title: ${
+              s.title || "Unknown"
+            }\n  Summary: ${s.summary?.slice(0, 800)}${
+              s.outline
+                ? `\n  OutlineHeadings: ${
+                    Array.isArray(s.outline)
+                      ? s.outline
+                          .slice(0, 5)
+                          .map((o: any) => o.heading)
+                          .join("; ")
+                      : ""
+                  }`
+                : ""
+            }`
+        )
+        .join("\n\n")
+    : "";
+
+  const rawContextBlock = page
+    ? `RAW_CONTEXT_BLOCK (may include memory, conversation, snippets):\n${page.slice(
+        0,
+        6000
+      )}`
+    : "";
+
+  const planningScaffold = `PLANNING_NOTE (invisible to user, use for internal reasoning then answer):
+1. Interpret intent
+2. Select relevant sources (summaries vs raw)
+3. Draft structured outline
+4. Produce final answer following TASK guidelines
+Do not include this note verbatim in final answer.`;
+
+  const userMessageBlock = `USER_MESSAGE:\n${message}`;
+
+  const full = [
+    systemBlock,
+    taskBlock,
+    planningScaffold,
+    summariesBlock,
+    rawContextBlock,
+    userMessageBlock,
+  ]
+    .filter(Boolean)
+    .join("\n\n---\n\n");
+
+  return full;
 }
 
 export async function generateText(env: CloudflareBindings, prompt: string) {
@@ -133,7 +218,11 @@ export async function streamText(
         await onChunk(text);
       }
     }
-    await onMetadata({ model: "gemini-2.0-flash-lite", tokens, usage: undefined });
+    await onMetadata({
+      model: "gemini-2.0-flash-lite",
+      tokens,
+      usage: undefined,
+    });
     const processing_time = Date.now() - start;
     return { processing_time };
   } catch (e: any) {
