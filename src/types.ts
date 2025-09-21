@@ -184,8 +184,18 @@ export interface CloudflareBindings {
   GEMINI_API_KEY: string;
   OPENAI_API_KEY: string;
   VOYAGE_API_KEY?: string;
+  // Memory extraction configuration (optional)
+  MEMORY_DAILY_CAP?: string; // numeric string, default 40
+  MEMORY_EXTRACTION_MODEL?: string; // overrides default low-cost model
+  MEMORY_EXTRACTION_DEBUG?: string; // when set truthy enables verbose logging
   // KV namespace for daily usage tracking (configure in wrangler.jsonc)
   USAGE_KV?: KVNamespaceBinding;
   // Allow default binding name too (wrangler.jsonc binding: "KV")
   KV?: KVNamespaceBinding;
+  // Maintenance worker feature flags (all optional)
+  DISABLE_CLEANUP?: string; // "1" to skip page/chunk cleanup
+  DISABLE_SUMMARIES?: string; // "1" to skip thread summarization
+  DISABLE_PURGE?: string; // "1" to skip purging archived threads
+  MAINT_BATCH_SIZE?: string; // numeric string controlling summarization batch size
+  MAINTENANCE_DEV_TOKEN?: string; // secret for manual /internal/maintenance/run trigger (dev only)
 }

@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import { stream as honoStream } from "hono/streaming";
 import { ChatRequestSchema } from "../schemas/chat";
 import type { CloudflareBindings } from "../types";
-import { buildPrompt, generateText, streamText } from "../services/gemini";
+import { buildPrompt, generateText, streamText } from "../services/models";
 import { formatSSE, setSSEHeaders } from "../utils/sse";
 
 export const chat = new Hono<{
@@ -25,7 +25,12 @@ chat.post("/", async (c) => {
     const { message, context } = parsed.data;
     const prompt = buildPrompt({ message, context });
     const start = Date.now();
-    const { text, processing_time, model } = await generateText(c.env, prompt);
+    const modelSpec = c.req.query("model") || undefined;
+    const { text, processing_time, model } = await generateText(
+      c.env,
+      prompt,
+      modelSpec
+    );
 
     return c.json({
       message: text,
@@ -56,6 +61,7 @@ chat.post("/stream", async (c) => {
 
     return honoStream(c, async (stream) => {
       setSSEHeaders(c);
+      const modelSpec = c.req.query("model") || undefined;
       const { processing_time } = await streamText(
         c.env,
         prompt,
@@ -69,7 +75,8 @@ chat.post("/stream", async (c) => {
           await stream.write(
             formatSSE("error", { error: err, code: "STREAM_ERROR" })
           );
-        }
+        },
+        modelSpec
       );
       await stream.write(formatSSE("done", { success: true, processing_time }));
     });

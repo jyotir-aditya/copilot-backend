@@ -6,7 +6,7 @@ import {
   savePersonalMemory,
   purgeArchivedThreads,
 } from "./memory";
-import { generateText } from "./gemini";
+import { generateText } from "./models";
 
 export interface SummarizationJob {
   threadId: string;
@@ -177,7 +177,7 @@ ${job.content}`;
  */
 export async function cleanupOldPages(
   env: CloudflareBindings,
-  ttlDays: number = 14
+  ttlDays: number = 30
 ): Promise<void> {
   const supabase = createClient(
     env.SUPABASE_URL,
@@ -328,9 +328,27 @@ export async function runMaintenanceWorkers(
 ): Promise<void> {
   try {
     console.log("Starting maintenance workers...");
+    const disableCleanup = env.DISABLE_CLEANUP === "1";
+    const disableSummaries = env.DISABLE_SUMMARIES === "1";
+    const disablePurge = env.DISABLE_PURGE === "1";
+    const batchSize = Math.max(
+      1,
+      Math.min(parseInt(env.MAINT_BATCH_SIZE || "5", 10) || 5, 10)
+    );
 
-    // Cleanup old pages (14 day TTL)
-    await cleanupOldPages(env, 14);
+    if (disableCleanup) {
+      console.log("⏭️  maintenance.skip_cleanup (DISABLE_CLEANUP=1)");
+    } else {
+      const t0 = Date.now();
+      try {
+        await cleanupOldPages(env, 14);
+        console.log("🧹 maintenance.cleanup_done", { ms: Date.now() - t0 });
+      } catch (e) {
+        console.error("maintenance.cleanup_error", {
+          error: (e as any)?.message,
+        });
+      }
+    }
 
     // Find threads that need summarization
     const supabase = createClient(
@@ -341,57 +359,74 @@ export async function runMaintenanceWorkers(
       }
     );
 
-    const { data: threadsNeedingSummary } = await supabase.rpc(
-      "find_threads_needing_summary",
-      {
-        interaction_threshold: 20,
-        token_threshold: 4000,
-      }
-    );
-
-    if (threadsNeedingSummary && threadsNeedingSummary.length > 0) {
-      console.log(
-        `Found ${threadsNeedingSummary.length} threads needing summarization`
-      );
-
-      // Process summarization jobs (limit to avoid timeouts)
-      const batchSize = 5;
-      for (
-        let i = 0;
-        i < Math.min(threadsNeedingSummary.length, batchSize);
-        i++
-      ) {
-        const thread = threadsNeedingSummary[i];
-        try {
-          await summarizeThread(env, {
-            threadId: thread.thread_id,
-            userId: thread.user_id,
-            interactionIds: thread.interaction_ids,
-          });
-        } catch (error) {
-          console.error(
-            `Failed to summarize thread ${thread.thread_id}:`,
-            error
-          );
+    if (disableSummaries) {
+      console.log("⏭️  maintenance.skip_summaries (DISABLE_SUMMARIES=1)");
+    } else {
+      const t1 = Date.now();
+      const { data: threadsNeedingSummary } = await supabase.rpc(
+        "find_threads_needing_summary",
+        {
+          interaction_threshold: 20,
+          token_threshold: 4000,
         }
+      );
+      if (threadsNeedingSummary && threadsNeedingSummary.length > 0) {
+        console.log("🧠 maintenance.summaries_found", {
+          count: threadsNeedingSummary.length,
+          batchSize,
+        });
+        for (
+          let i = 0;
+          i < Math.min(threadsNeedingSummary.length, batchSize);
+          i++
+        ) {
+          const thread = threadsNeedingSummary[i];
+          const sStart = Date.now();
+          try {
+            await summarizeThread(env, {
+              threadId: thread.thread_id,
+              userId: thread.user_id,
+              interactionIds: thread.interaction_ids,
+            });
+            console.log("📝 maintenance.thread_summarized", {
+              threadId: thread.thread_id,
+              ms: Date.now() - sStart,
+            });
+          } catch (error) {
+            console.error("maintenance.thread_summary_error", {
+              threadId: thread.thread_id,
+              error: (error as any)?.message,
+            });
+          }
+        }
+      } else {
+        console.log("🧠 maintenance.no_threads_for_summary");
       }
+      console.log("🧠 maintenance.summaries_phase_complete", {
+        ms: Date.now() - t1,
+      });
     }
 
     // Purge archived threads past retention window (30 days)
-    try {
-      const purgeResult = await purgeArchivedThreads(env, 30);
-      if (purgeResult.purged > 0) {
-        console.log(
-          `Purged ${purgeResult.purged} archived threads older than ${purgeResult.retentionDays} days`
-        );
-      } else {
-        console.log("No archived threads eligible for purge");
+    if (disablePurge) {
+      console.log("⏭️  maintenance.skip_purge (DISABLE_PURGE=1)");
+    } else {
+      const t2 = Date.now();
+      try {
+        const purgeResult = await purgeArchivedThreads(env, 30);
+        console.log("🗑️  maintenance.purge_result", purgeResult);
+      } catch (e) {
+        console.error("maintenance.purge_error", {
+          error: (e as any)?.message,
+        });
+      } finally {
+        console.log("🗑️  maintenance.purge_phase_complete", {
+          ms: Date.now() - t2,
+        });
       }
-    } catch (e) {
-      console.error("Failed to purge archived threads", e);
     }
 
-    console.log("Maintenance workers completed successfully");
+    console.log("✅ maintenance.all_done");
   } catch (error) {
     console.error("Maintenance workers failed:", error);
     throw error;

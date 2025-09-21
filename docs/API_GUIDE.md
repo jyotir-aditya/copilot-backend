@@ -37,16 +37,19 @@ Process user queries with automatic context retrieval and page indexing.
 }
 ```
 
-**Success Response:**
+**Success Response (Markdown Output):**
 
 ```json
 {
   "status": "success",
-  "response": "AI response with context",
+  "response": "AI response with context (GitHub-Flavored Markdown)",
   "threadId": "thread_123",
+  "format": "markdown",
   "usage": { "promptTokens": 1500, "responseTokens": 500 }
 }
 ```
+
+Field `format` indicates how to render `response`. Current value is always `markdown` (GFM). Clients that ignore it still see readable plaintext since Markdown degrades gracefully.
 
 **Resync Required:**
 
@@ -62,7 +65,7 @@ Process user queries with automatic context retrieval and page indexing.
 
 ### 2. **POST `/api/query/stream`** - Streaming Responses
 
-Same request format as `/api/query`, returns Server-Sent Events stream:
+Same request format as `/api/query`, returns Server-Sent Events stream. The server now emits a `format` event immediately after `threadId` so the client can choose a renderer (currently always `markdown`).
 
 ```javascript
 const response = await fetch("/api/query/stream", {
@@ -85,15 +88,50 @@ while (true) {
   const lines = chunk.split("\n");
 
   for (const line of lines) {
-    if (line.startsWith("data: ")) {
-      const data = JSON.parse(line.substring(6));
-      if (data.type === "content") {
-        console.log(data.content); // Streaming content
-      }
+    if (!line.startsWith("data: ")) continue;
+    const payload = JSON.parse(line.slice(6));
+    switch (payload.event) {
+      case "threadId":
+        currentThreadId = payload.data.threadId;
+        break;
+      case "format":
+        renderMode = payload.data.format; // expect 'markdown'
+        break;
+      case "chunk":
+        buffer += payload.data.text;
+        scheduleRender(buffer, renderMode);
+        break;
+      case "metadata":
+        // optional: provider/model info
+        break;
+      case "error":
+        console.error("Stream error", payload.data);
+        break;
+      case "done":
+        finalize(buffer, payload.data);
+        break;
     }
   }
 }
 ```
+
+**Streaming Event Types**
+
+| Event    | Payload Example                                                        | Description                      |
+| -------- | ---------------------------------------------------------------------- | -------------------------------- |
+| threadId | `{ "threadId": "thread_123" }`                                         | Sent first.                      |
+| format   | `{ "format": "markdown" }`                                             | Declares rendering format (GFM). |
+| metadata | `{ "model": "gemini:gemini-2.0-flash" }`                               | May repeat as provider resolves. |
+| chunk    | `{ "text": "partial markdown" }`                                       | Append to buffer.                |
+| error    | `{ "error": "message", "code": "STREAM_ERROR" }`                       | Non-fatal error info.            |
+| done     | `{ "usage": { ... }, "threadId": "thread_123", "format": "markdown" }` | Terminal event.                  |
+
+Client Strategy:
+
+1. Default to plaintext until `format` arrives.
+2. On `format: markdown`, switch to a Markdown renderer (sanitize HTML if enabled).
+3. Debounce rendering (e.g. every 75–150ms) for smooth streaming.
+4. On `done`, persist message and token usage.
 
 ### 3. **GET `/api/threads/{threadId}/history`** - Thread History
 
@@ -520,6 +558,35 @@ The system will log which provider is being used and show API key status in the 
 
 ## 📈 Best Practices
 
+### Model Selection & Providers
+
+You can specify which LLM provider/model to use per request using the `model` field or `?model=` query parameter (chat routes). Format:
+
+`provider:modelName`
+
+Examples:
+
+```json
+{ "model": "gemini:gemini-2.0-flash-lite" }
+{ "model": "openai:gpt-4o-mini" }
+```
+
+If you omit the provider prefix, it defaults to `gemini`.
+
+Streaming:
+
+- Gemini: native streaming
+- OpenAI: SSE streaming implemented
+- Other providers can be added by registering a new adapter in `services/models/providers`.
+
+To add a provider:
+
+1. Create `services/models/providers/<name>.ts` exporting a `ProviderAdapter`.
+2. Register it in `services/models/index.ts` (or dynamically via `registerProvider`).
+3. Implement both `generate` and (optionally) `stream` methods.
+
+List of built-in providers (static): gemini, openai.
+
 ### 1. **Thread Management**
 
 - Use consistent thread ID format
@@ -627,6 +694,93 @@ State machine:
 ### Restore
 
 - Clears `archived_at`
+
+## ⏱️ Background Workers & Maintenance
+
+The backend uses a Cloudflare Cron Trigger (configured in `wrangler.jsonc`) to run periodic maintenance. Current schedule: `*/15 * * * *` (every 15 minutes).
+
+### Tasks Per Run
+
+Each scheduled invocation calls the orchestrator `runMaintenanceWorkers`:
+
+| Phase     | Purpose                                                                               | Default | Flag to Disable       |
+| --------- | ------------------------------------------------------------------------------------- | ------- | --------------------- |
+| Cleanup   | Remove stale page + chunk records older than 14 days                                  | Enabled | `DISABLE_CLEANUP=1`   |
+| Summaries | Summarize threads exceeding interaction or token thresholds (20 msgs OR >4000 tokens) | Enabled | `DISABLE_SUMMARIES=1` |
+| Purge     | Permanently delete archived threads older than 30 days                                | Enabled | `DISABLE_PURGE=1`     |
+
+### Batch Control
+
+Summarization processes up to `MAINT_BATCH_SIZE` threads per run (default 5, max 10). Set an env var:
+
+```env
+MAINT_BATCH_SIZE=3
+```
+
+### Logging Conventions
+
+Structured console logs (prefix icons):
+
+| Log                                | Meaning                               |
+| ---------------------------------- | ------------------------------------- |
+| `⏰ maintenance.start`             | Cron run begins (shows flags, runId). |
+| `🧹 maintenance.cleanup_done`      | Page/chunk cleanup finished (ms).     |
+| `🧠 maintenance.summaries_found`   | Threads queued for summarization.     |
+| `📝 maintenance.thread_summarized` | Individual thread summarized (ms).    |
+| `🗑️  maintenance.purge_result`     | Purge counts for archived threads.    |
+| `✅ maintenance.all_done`          | Successful completion.                |
+| `maintenance.*_error`              | Error details per phase.              |
+
+### Environment Flags (Feature Toggles)
+
+Add to Cloudflare environment (dashboard or `wrangler secret put`):
+
+```env
+DISABLE_CLEANUP=1       # Skip stale page cleanup
+DISABLE_SUMMARIES=1     # Skip thread summarization phase
+DISABLE_PURGE=1         # Skip archived thread purge
+MAINT_BATCH_SIZE=8      # Summarize up to 8 threads per run
+```
+
+All flags are optional; absence = feature enabled.
+
+### Local Testing
+
+You can simulate a cron run locally:
+
+```bash
+wrangler dev --test-scheduled
+```
+
+Or manually craft a scheduled event (in a Node script hitting your Worker dev endpoint if exposing a test hook). Simpler: temporarily expose a diagnostic HTTP route that calls `runMaintenanceWorkers(env)`—remove before production.
+
+### When Summaries Trigger
+
+The DB function `find_threads_needing_summary` (called via RPC) returns candidates where either:
+
+- Interaction count > 20, or
+- Estimated token total > 4000
+
+Summaries help shrink future context retrieval and enable purging archived interactions later.
+
+### Operational Guidance
+
+| Scenario                     | Action                                                               |
+| ---------------------------- | -------------------------------------------------------------------- |
+| High write load              | Lower `MAINT_BATCH_SIZE` to reduce per-run time.                     |
+| Large backlog of old threads | Temporarily increase cron frequency (e.g. every 5 mins) then revert. |
+| Debugging missed summaries   | Enable logs + set `MAINT_BATCH_SIZE=1` for isolation.                |
+| Storage pressure from pages  | Reduce page TTL days in `cleanupOldPages` call (currently 14).       |
+
+### Future Enhancements (Ideas)
+
+- Adaptive scheduling (skip cleanup if no stale pages last 2 runs)
+- Rate-based summarization (prioritize longest threads first)
+- Metrics export (counts → analytics store)
+- Dead-letter queue for failed summarizations
+
+---
+
 - Thread usable immediately
 
 ### Purge

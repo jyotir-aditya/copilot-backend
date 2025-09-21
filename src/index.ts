@@ -5,8 +5,15 @@ import { memory } from "./routes/memory";
 import { supabaseAuth } from "./middleware/auth";
 import type { CloudflareBindings } from "./types";
 import { core } from "./routes/core";
+import { handleScheduled } from "./workers/scheduled";
+import { runMaintenanceWorkers } from "./services/workers";
 
-// App with typed bindings for Cloudflare env vars
+// Minimal ExecutionContext type to satisfy TS without additional deps
+interface ExecutionContext {
+  waitUntil(promise: Promise<any>): void;
+  passThroughOnException(): void;
+}
+
 const app = new Hono<{
   Bindings: CloudflareBindings;
   Variables: { user: unknown };
@@ -22,7 +29,7 @@ app.use(
   })
 );
 
-app.get("/", (c) => c.text("AI Browser Backend is running"));
+app.get("/", (c) => c.text("AI Browser Backend is running v0.1.0"));
 
 // Test endpoint to show embedding provider status
 app.get("/api/embedding-status", (c) => {
@@ -64,4 +71,33 @@ app.route("/api", core);
 // Memory & RAG routes (with JWT auth middleware)
 app.route("/api", memory);
 
-export default app;
+// Local/dev manual maintenance trigger (NOT for production exposure)
+app.post("/internal/maintenance/run", async (c) => {
+  // Require a shared secret header to reduce accidental exposure
+  const provided = c.req.header("x-maintenance-token");
+  const expected = (c.env as any).MAINTENANCE_DEV_TOKEN;
+  if (!expected || provided !== expected) {
+    return c.json({ status: "error", error: "Unauthorized" }, 401);
+  }
+  const started = Date.now();
+  try {
+    await runMaintenanceWorkers(c.env);
+    return c.json({
+      status: "success",
+      ms: Date.now() - started,
+    });
+  } catch (e) {
+    return c.json(
+      { status: "error", error: (e as any)?.message || "maintenance_failed" },
+      500
+    );
+  }
+});
+
+// Combined export for Cloudflare Workers
+export default {
+  fetch(request: Request, env: CloudflareBindings, ctx: ExecutionContext) {
+    return (app as any).fetch(request, env, ctx);
+  },
+  scheduled: handleScheduled,
+};

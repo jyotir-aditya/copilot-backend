@@ -16,6 +16,11 @@
   "observability": {
     "enabled": true,
     "head_sampling_rate": 1
+  },
+  "triggers": {
+    "crons": [
+      "*/15 * * * *" // phase 1: memory extraction / maintenance scaffold
+    ]
   }
   // Environment vars are provided at deploy/runtime. For local dev, set in .dev.vars
   // See: https://developers.cloudflare.com/workers/configuration/environment-variables/

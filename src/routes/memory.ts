@@ -9,7 +9,8 @@ import {
   getUserPlan,
 } from "../services/limits";
 import { logEvent, logUsage } from "../services/logging";
-import { buildPrompt, streamText, generateText } from "../services/gemini";
+import { buildPrompt, streamText, generateText } from "../services/models";
+import { parseModelSpec } from "../services/models/base";
 import { formatSSE, setSSEHeaders } from "../utils/sse";
 import {
   QueryPayloadSchema,
@@ -26,7 +27,6 @@ import {
   indexPage,
   checkMissingPages,
   retrieveContext,
-  savePersonalMemory,
   shouldSummarizeThread,
 } from "../services/memory";
 // Added lifecycle functions
@@ -37,6 +37,8 @@ import {
 } from "../services/memory";
 import { estimateTokens } from "../services/embedding";
 import { detectTask } from "../services/taskDetection";
+import { extractInlinePersonalMemories } from "../services/memoryExtraction";
+import { createClient } from "@supabase/supabase-js";
 
 export const memory = new Hono<{
   Bindings: CloudflareBindings;
@@ -67,6 +69,17 @@ memory.post("/query", authJwt(), async (c) => {
   }
 
   const { query, threadId, model, pages } = parseResult.data;
+  // Parse requested model spec early for logging (may fallback to defaults later)
+  const requestedSpec = parseModelSpec(model);
+  const requestStart = Date.now();
+  const autoRequested =
+    requestedSpec.provider === "auto" || requestedSpec.model === "auto";
+  console.log("🧾 Model request received", {
+    rawModelParam: model,
+    requestedProvider: requestedSpec.provider,
+    requestedModel: requestedSpec.model,
+    autoRequested,
+  });
   const promptTokens = estimateTokens(query);
 
   // Check usage limits
@@ -208,12 +221,14 @@ memory.post("/query", authJwt(), async (c) => {
     tokensEst: promptTokens,
   });
 
-  // Retrieve context
+  // Retrieve context (personal memories now only added post-response via LLM extraction pipeline)
   const context = await retrieveContext(c.env, {
     userId,
     query,
     threadId: currentThreadId,
     pageUrls: pages?.map((p) => p.url),
+    maxPersonalMemories: 3,
+    personalMemoryThreshold: 0.6,
   });
 
   const taskDetection = detectTask(query);
@@ -227,6 +242,7 @@ memory.post("/query", authJwt(), async (c) => {
     hasPageChunks: context.pageChunks?.length || 0,
     hasInteractions: context.interactions?.length || 0,
     hasSummaries: context.threadSummaries?.length || 0,
+    personalMemoriesCount: context.personalMemories?.length || 0,
   });
 
   const fullPrompt = buildPrompt({
@@ -252,17 +268,43 @@ memory.post("/query", authJwt(), async (c) => {
   let completionTokens = 0;
 
   try {
-    console.log("🤖 Calling Gemini with prompt...");
-    const result = await generateText(c.env, fullPrompt);
+    console.log("🤖 Generating response", {
+      phase: "before_generate",
+      requestedProvider: requestedSpec.provider,
+      requestedModel: requestedSpec.model,
+      rawModelParam: model,
+    });
+    const result = await generateText(c.env, fullPrompt, model);
+    // If adapter returns a bare model name (no provider prefix), keep original requested provider
+    const rawResolvedModel = result.model || model || "";
+    let resolvedSpec = parseModelSpec(rawResolvedModel);
+    if (!rawResolvedModel.includes(":")) {
+      // preserve requested provider when returned model lacks provider prefix
+      resolvedSpec = {
+        provider: requestedSpec.provider,
+        model: resolvedSpec.model,
+      };
+    }
     responseText = result.text;
     completionTokens = estimateTokens(responseText);
 
-    console.log("✅ Gemini response received:", {
+    const latencyMs = Date.now() - requestStart;
+    console.log("✅ Generation completed", {
       responseLength: responseText.length,
       responsePreview: responseText.substring(0, 200) + "...",
       processingTime: result.processing_time,
-      model: result.model,
+      latencyMs,
+      provider: resolvedSpec.provider,
+      model: resolvedSpec.model,
+      resolvedModelRaw: result.model,
       estimatedTokens: completionTokens,
+      autoResolution: autoRequested
+        ? {
+            requestedRaw: model,
+            finalProvider: resolvedSpec.provider,
+            finalModel: resolvedSpec.model,
+          }
+        : undefined,
     });
 
     // Save assistant response
@@ -272,14 +314,43 @@ memory.post("/query", authJwt(), async (c) => {
       content: responseText,
       tokensEst: completionTokens,
     });
+    // Optional per-request debug override via header
+    if (c.req.header("x-memory-debug") === "1") {
+      (c.env as any).MEMORY_EXTRACTION_DEBUG = "1";
+    }
+    // Schedule inline personal memory extraction using execution context so worker stays alive
+    try {
+      const recentForExtraction = await getThreadHistory(
+        c.env,
+        currentThreadId,
+        userId,
+        12
+      );
+      c.executionCtx.waitUntil(
+        extractInlinePersonalMemories(
+          c.env,
+          userId,
+          currentThreadId,
+          recentForExtraction
+        )
+      );
+      console.log("▶ scheduledInlineExtraction:queued", {
+        userId,
+        threadId: currentThreadId,
+        interactionsForExtraction: recentForExtraction.length,
+        mode: "non-stream",
+      });
+    } catch (e) {
+      console.warn("Inline memory extraction scheduling failed", e);
+    }
 
     // Log usage and events
     await Promise.all([
       logUsage(
         c.env,
         userId,
-        "gemini",
-        model || "gemini-1.5-flash",
+        resolvedSpec.provider,
+        resolvedSpec.model,
         promptTokens,
         completionTokens
       ),
@@ -288,10 +359,16 @@ memory.post("/query", authJwt(), async (c) => {
         requests: 1,
       }),
       logEvent(c.env, userId, "query", {
-        model: model || "gemini-1.5-flash",
+        provider: resolvedSpec.provider,
+        model: resolvedSpec.model,
+        requestedProvider: requestedSpec.provider,
+        requestedModel: requestedSpec.model,
+        rawModelParam: model,
         promptTokens,
         responseTokens: completionTokens,
         threadId: currentThreadId,
+        latencyMs,
+        autoRequested,
       }),
     ]);
 
@@ -299,6 +376,7 @@ memory.post("/query", authJwt(), async (c) => {
       status: "success",
       response: responseText,
       threadId: currentThreadId,
+      format: "markdown",
       usage: {
         promptTokens,
         responseTokens: completionTokens,
@@ -309,6 +387,10 @@ memory.post("/query", authJwt(), async (c) => {
     await logEvent(c.env, userId, "query_error", {
       error: error instanceof Error ? error.message : "Unknown error",
       threadId: currentThreadId,
+      requestedProvider: requestedSpec.provider,
+      requestedModel: requestedSpec.model,
+      rawModelParam: model,
+      autoRequested,
     });
 
     return c.json(
@@ -344,6 +426,15 @@ memory.post("/query/stream", authJwt(), async (c) => {
   }
 
   const { query, threadId, model, pages } = parseResult.data;
+  const requestedSpec = parseModelSpec(model);
+  const autoRequestedStream =
+    requestedSpec.provider === "auto" || requestedSpec.model === "auto";
+  console.log("🧾 (stream) Model request received", {
+    rawModelParam: model,
+    requestedProvider: requestedSpec.provider,
+    requestedModel: requestedSpec.model,
+    autoRequested: autoRequestedStream,
+  });
   const promptTokens = estimateTokens(query);
 
   // Check usage limits
@@ -468,12 +559,14 @@ memory.post("/query/stream", authJwt(), async (c) => {
     tokensEst: promptTokens,
   });
 
-  // Retrieve context
+  // Retrieve context (no pre-retrieval heuristic capture; relies on post-response extraction)
   const context = await retrieveContext(c.env, {
     userId,
     query,
     threadId: currentThreadId,
     pageUrls: pages?.map((p) => p.url),
+    maxPersonalMemories: 3,
+    personalMemoryThreshold: 0.6,
   });
   const taskDetection = detectTask(query);
   console.log("🧪 Task detection (stream):", taskDetection);
@@ -485,6 +578,7 @@ memory.post("/query/stream", authJwt(), async (c) => {
     hasPageChunks: context.pageChunks?.length || 0,
     hasInteractions: context.interactions?.length || 0,
     hasSummaries: context.threadSummaries?.length || 0,
+    personalMemoriesCount: context.personalMemories?.length || 0,
   });
 
   const fullPrompt = buildPrompt({
@@ -500,10 +594,13 @@ memory.post("/query/stream", authJwt(), async (c) => {
     taskType: taskDetection.task,
   });
 
-  console.log("🤖 Final prompt for AI (streaming):", JSON.stringify({
-    promptLength: fullPrompt.length,
-    promptPreview: fullPrompt.substring(0, 300) + "...",
-  }));
+  console.log(
+    "🤖 Final prompt for AI (streaming):",
+    JSON.stringify({
+      promptLength: fullPrompt.length,
+      promptPreview: fullPrompt.substring(0, 300) + "...",
+    })
+  );
 
   const started = Date.now();
   return honoStream(c, async (s) => {
@@ -511,9 +608,20 @@ memory.post("/query/stream", authJwt(), async (c) => {
     let outChars = 0;
     let chunkCount = 0;
     let responseContent = "";
+    let resolvedProvider = requestedSpec.provider;
+    let resolvedModel = requestedSpec.model;
+    let firstMetadataReceived = false;
 
     await s.write(formatSSE("threadId", { threadId: currentThreadId }));
+    // Inform client early about content format for renderer selection
+    await s.write(formatSSE("format", { format: "markdown" }));
 
+    console.log("🤖 (stream) Starting generation", {
+      requestedProvider: requestedSpec.provider,
+      requestedModel: requestedSpec.model,
+      rawModelParam: model,
+      autoRequested: autoRequestedStream,
+    });
     await streamText(
       c.env,
       fullPrompt,
@@ -524,11 +632,30 @@ memory.post("/query/stream", authJwt(), async (c) => {
         await s.write(formatSSE("chunk", { text }));
       },
       async (metadata) => {
+        // Capture resolved model; keep provider if model string has no provider prefix
+        if (metadata?.model) {
+          const parsed = parseModelSpec(metadata.model);
+          if (metadata.model.includes(":")) {
+            resolvedProvider = parsed.provider;
+          }
+          resolvedModel = parsed.model;
+        }
+        if (!firstMetadataReceived) {
+          firstMetadataReceived = true;
+          console.log("📡 (stream) First metadata", {
+            metadata,
+            resolvedProvider,
+            resolvedModel,
+            autoRequested: autoRequestedStream,
+          });
+        }
         await s.write(formatSSE("metadata", metadata));
       },
       async (err) => {
+        console.error("❌ (stream) Error during generation", err);
         await s.write(formatSSE("error", { error: err, code: "STREAM_ERROR" }));
-      }
+      },
+      model
     );
 
     const elapsed = Date.now() - started;
@@ -541,6 +668,13 @@ memory.post("/query/stream", authJwt(), async (c) => {
       outChars,
       processingTime: elapsed,
       estimatedTokens: completionTokens,
+      autoResolution: autoRequestedStream
+        ? {
+            requestedRaw: model,
+            finalProvider: resolvedProvider,
+            finalModel: resolvedModel,
+          }
+        : undefined,
     });
 
     // Save assistant response
@@ -550,14 +684,43 @@ memory.post("/query/stream", authJwt(), async (c) => {
       content: responseContent,
       tokensEst: completionTokens,
     });
+    // Optional per-request debug override via header
+    if (c.req.header("x-memory-debug") === "1") {
+      (c.env as any).MEMORY_EXTRACTION_DEBUG = "1";
+    }
+    // Schedule inline personal memory extraction using execution context (stream path)
+    try {
+      const recentForExtraction = await getThreadHistory(
+        c.env,
+        currentThreadId,
+        userId,
+        12
+      );
+      c.executionCtx.waitUntil(
+        extractInlinePersonalMemories(
+          c.env,
+          userId,
+          currentThreadId,
+          recentForExtraction
+        )
+      );
+      console.log("▶ scheduledInlineExtraction:queued", {
+        userId,
+        threadId: currentThreadId,
+        interactionsForExtraction: recentForExtraction.length,
+        mode: "stream",
+      });
+    } catch (e) {
+      console.warn("Inline memory extraction (stream) scheduling failed", e);
+    }
 
     // Log usage and events
     await Promise.all([
       logUsage(
         c.env,
         userId,
-        "gemini",
-        model || "gemini-1.5-flash",
+        resolvedProvider,
+        resolvedModel,
         promptTokens,
         completionTokens
       ),
@@ -566,12 +729,17 @@ memory.post("/query/stream", authJwt(), async (c) => {
         requests: 1,
       }),
       logEvent(c.env, userId, "query_stream", {
-        model: model || "gemini-1.5-flash",
+        provider: resolvedProvider,
+        model: resolvedModel,
+        requestedProvider: requestedSpec.provider,
+        requestedModel: requestedSpec.model,
+        rawModelParam: model,
         promptTokens,
         responseTokens: completionTokens,
         threadId: currentThreadId,
         chunkCount,
         elapsed,
+        autoRequested: autoRequestedStream,
       }),
     ]);
 
@@ -579,6 +747,7 @@ memory.post("/query/stream", authJwt(), async (c) => {
       formatSSE("done", {
         usage: { promptTokens, responseTokens: completionTokens },
         threadId: currentThreadId,
+        format: "markdown",
       })
     );
   });
@@ -904,4 +1073,59 @@ memory.post("/resync", authJwt(), async (c) => {
       500
     );
   }
+});
+
+/**
+ * GET /api/memory/personal - List personal memories (optional category & limit)
+ */
+memory.get("/memory/personal", authJwt(), async (c) => {
+  const userId = c.get("userId");
+  const category = c.req.query("category");
+  const limit = Math.min(parseInt(c.req.query("limit") || "30", 10) || 30, 100);
+  const supabase = createClient(
+    c.env.SUPABASE_URL,
+    c.env.SUPABASE_SERVICE_ROLE_KEY,
+    { auth: { persistSession: false } }
+  );
+  let query = supabase
+    .from("personal_memory")
+    .select("id, content, category, first_seen, last_seen")
+    .eq("user_id", userId)
+    .order("last_seen", { ascending: false })
+    .limit(limit);
+  if (category) query = query.eq("category", category);
+  const { data, error } = await query;
+  if (error) {
+    return c.json({ status: "error", error: error.message }, 500);
+  }
+  return c.json({ status: "success", memories: data || [] });
+});
+
+/**
+ * DELETE /api/memory/personal/:id - Delete a personal memory
+ */
+memory.delete("/memory/personal/:id", authJwt(), async (c) => {
+  const userId = c.get("userId");
+  const id = c.req.param("id");
+  const supabase = createClient(
+    c.env.SUPABASE_URL,
+    c.env.SUPABASE_SERVICE_ROLE_KEY,
+    { auth: { persistSession: false } }
+  );
+  const { data: row, error: fetchErr } = await supabase
+    .from("personal_memory")
+    .select("id, user_id")
+    .eq("id", id)
+    .maybeSingle();
+  if (fetchErr || !row || row.user_id !== userId) {
+    return c.json({ status: "error", error: "Not found" }, 404);
+  }
+  const { error: delErr } = await supabase
+    .from("personal_memory")
+    .delete()
+    .eq("id", id);
+  if (delErr) {
+    return c.json({ status: "error", error: delErr.message }, 500);
+  }
+  return c.json({ status: "success", deleted: id });
 });
