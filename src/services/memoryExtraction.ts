@@ -44,17 +44,56 @@ function canonicalizeName(content: string): {
   category?: ExtractionCandidate["category"];
   boosted?: boolean;
 } | null {
-  // Match variants: My name is X. / I'm X / I am X / This is X (less strict) – single or double token name
-  const match = content
-    .trim()
-    .replace(/^[•\-]\s*/, "")
-    .match(
-      /\b(?:my name is|i am|i'm)\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)(?:[\.\!\s]|$)/i
-    );
+  const normalized = content.trim().replace(/^[•\-]\s*/, "");
+
+  // Skip questions entirely - they should never be name extractions
+  if (/\?/.test(normalized)) return null;
+
+  // Skip if contains interrogative words that indicate questions
+  if (/\b(what|where|when|why|how|which|who)\b/i.test(normalized)) return null;
+
+  // Enhanced patterns for name detection - more flexible but still safe
+  const patterns = [
+    // Direct declarations: "My name is X", "I am X", "I'm X", "Call me X"
+    /\b(?:my name is|i am|i'm|call me)\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)(?:[\.\!\s]|$)/i,
+    // From extracted memories: "The user's name is X"
+    /\buser'?s?\s+name\s+is\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)/i,
+    // Alternative forms: "I go by X", "People call me X"
+    /\b(?:i go by|people call me|everyone calls me)\s+([A-Z][a-z]+)/i,
+  ];
+
+  let match = null;
+  for (const pattern of patterns) {
+    match = normalized.match(pattern);
+    if (match) break;
+  }
+
   if (!match) return null;
   const rawName = match[1].trim();
-  // Basic guard against obviously non-names (all caps or contains digits)
+
+  // Enhanced validation for actual names
+  // Reject if contains digits, common prepositions, question words, or locations
   if (/\d/.test(rawName)) return null;
+  if (
+    /\b(on|in|at|from|to|with|by|for|of|about|over|under|through|during|before|after|which|what|where|when|why|how|page|url|website|site|going|coming|looking|searching)\b/i.test(
+      rawName
+    )
+  )
+    return null;
+
+  // Name should be reasonable length (2-30 chars) and contain at least one letter
+  if (rawName.length < 2 || rawName.length > 30 || !/[a-zA-Z]/.test(rawName))
+    return null;
+
+  // Additional check: ensure the context makes sense as a name declaration
+  // Skip if the full sentence structure suggests a question or location reference
+  if (
+    /\b(am|are|is)\s+(on|in|at|from|to|with|going|coming|looking|searching)\b/i.test(
+      normalized
+    )
+  )
+    return null;
+
   const canonical = `The user's name is ${rawName}.`;
   return { content: canonical, category: "fact", boosted: true };
 }
@@ -143,21 +182,64 @@ function passesHeuristics(c: ExtractionCandidate): boolean {
     c._rejectionReason = "too_long";
     return false;
   }
-  if (/\?$/.test(txt)) {
-    c._rejectionReason = "question";
+
+  // Enhanced question detection - reject anything that looks like a question
+  if (/\?$/.test(txt) || /\b(what|where|when|why|how|which|who)\b/i.test(txt)) {
+    c._rejectionReason = "question_or_interrogative";
     return false;
   }
+
+  // Reject fragments that don't make sense as memories
   if (
-    /\b(today|right now|currently|this week|later today)\b/i.test(txt) &&
+    /\b(on which|in which|at which|from which|to which|page url|website url)\b/i.test(
+      txt
+    )
+  ) {
+    c._rejectionReason = "incomplete_phrase";
+    return false;
+  }
+
+  // Enhanced nonsensical extraction detection
+  if (
+    /\b(name is (on|in|at|from|to|with|which|what|where|going|coming|looking))\b/i.test(
+      txt
+    )
+  ) {
+    c._rejectionReason = "nonsensical_extraction";
+    return false;
+  }
+
+  // Reject obviously malformed or incomplete sentences
+  if (
+    /\b(am on|is on|are on)\s+(which|what|where|how|page|url|site)\b/i.test(txt)
+  ) {
+    c._rejectionReason = "malformed_sentence";
+    return false;
+  }
+
+  // Enhanced ephemeral content detection
+  if (
+    /\b(today|right now|currently|this week|later today|page url|website|site)\b/i.test(
+      txt
+    ) &&
     !/usually|often|tend to/.test(txt)
   ) {
     c._rejectionReason = "ephemeral";
     return false;
   }
+
+  // Must contain first-person references to be a personal memory
   if (!/(\bi\b|\bmy\b|\bmine\b|\bwe\b)/i.test(txt)) {
     c._rejectionReason = "no_first_person";
     return false;
   }
+
+  // Reject if it's clearly a question disguised as a statement
+  if (/\b(which (page|url|site|website))\b/i.test(txt)) {
+    c._rejectionReason = "disguised_question";
+    return false;
+  }
+
   return true;
 }
 
@@ -245,7 +327,36 @@ export async function extractInlinePersonalMemories(
 
   const concatenated = recentUserMessages.join("\n").slice(0, 1500);
 
-  const prompt = `Extract durable, explicit personal memories from ONLY the USER messages below.\nReturn JSON array: [{"content":"string","category":"preference|fact|habit|note","confidence":0-1}]\nSTRICT RULES:\n- ONLY include explicit first-person statements (e.g. 'I like X', 'My favorite food is Y', 'I live in Z').\n- DO NOT infer meta-preferences from request style (e.g. asking for many lists, counts, enumerations).\n- DO NOT store generic behaviors like 'The user likes lists', 'The user likes counting', 'The user likes lists of animals'.\n- Exclude questions, commands, speculative or ephemeral states (today, right now).\n- Max 5 items. Keep each under 160 chars.\n\nUSER_MESSAGES:\n${concatenated}\n\nJSON:`;
+  const prompt = `Extract durable, explicit personal memories from ONLY the USER messages below.
+Return JSON array: [{"content":"string","category":"preference|fact|habit|note","confidence":0-1}]
+
+CRITICAL RULES - READ CAREFULLY:
+1. ONLY extract explicit first-person statements about the user's personal information
+2. NEVER extract questions, interrogatives, or anything ending with "?"
+3. NEVER extract incomplete phrases like "name is on which", "am on which", "is on page"
+4. NEVER extract temporary states like "I am on page X" or "I am looking at website Y"
+5. NEVER extract location queries like "which page", "which url", "which site"
+
+EXTRACT ONLY:
+- Personal facts: "My name is John", "I live in Seattle", "I work as a teacher"
+- Preferences: "I love pizza", "My favorite color is blue" 
+- Habits: "I exercise every morning", "I usually drink coffee"
+- Stable personal information that would be true tomorrow
+
+DO NOT EXTRACT:
+- Questions: "What is my name?", "Where am I?", "I am on which page?"
+- Commands: "Show me...", "Tell me..."
+- Temporary browsing states: "I am on this page", "I am viewing this site"
+- Meta behaviors: "I like lists", "I like counting"
+- Incomplete fragments: "name is on", "am on which"
+- Anything containing "which", "what", "where", "how", "page url", "website"
+
+VALIDATION: Each extracted memory should make complete sense as a standalone statement about the user's lasting personal information.
+
+USER_MESSAGES:
+${concatenated}
+
+JSON:`;
 
   const model =
     modelOverride || env.MEMORY_EXTRACTION_MODEL || "gemini-2.0-flash-lite";

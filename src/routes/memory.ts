@@ -26,8 +26,12 @@ import {
   getThreadHistory,
   indexPage,
   checkMissingPages,
+  isPageContentCurrent,
+  shouldSkipIndexing,
+  filterPagesNeedingIndexing,
   retrieveContext,
   shouldSummarizeThread,
+  detectStubContent,
 } from "../services/memory";
 // Added lifecycle functions
 import {
@@ -122,6 +126,15 @@ memory.post("/query", authJwt(), async (c) => {
     );
   }
 
+  // Initialize indexing metrics
+  let indexingMetrics = {
+    pagesSubmitted: 0,
+    pagesIndexed: 0,
+    embeddingsSaved: 0,
+    costOptimization: true,
+    reasons: {} as Record<string, number>,
+  };
+
   // Check for missing pages (resync protocol)
   if (pages && pages.length > 0) {
     const pagesWithHash = pages.filter((p) => p.embedded && p.hash);
@@ -144,32 +157,134 @@ memory.post("/query", authJwt(), async (c) => {
       }
     }
 
-    // Index pages that need indexing
-    console.log("📄 Checking pages for indexing:", {
-      totalPages: pages.length,
-      pagesWithData: pages.filter((p) => p.data).length,
-      pagesNotEmbedded: pages.filter((p) => !p.embedded).length,
-      pagesAlreadyEmbedded: pages.filter((p) => p.embedded).length,
-      pageDetails: pages.map((p) => ({
-        url: p.url,
-        hasData: !!p.data,
-        dataLength: p.data?.length || 0,
-        embedded: p.embedded,
-        hash: p.hash,
-        willProcess: !!(p.data && !p.embedded),
-      })),
-    });
+    // Quick early exit for pages that definitely don't need indexing
+    const pagesNeedingWork = pages.filter((p) => p.data && !p.embedded);
+    if (pagesNeedingWork.length === 0) {
+      console.log("⚡ All pages already embedded, skipping indexing entirely");
+      indexingMetrics = {
+        pagesSubmitted: pages.length,
+        pagesIndexed: 0,
+        embeddingsSaved: 0,
+        costOptimization: true,
+        reasons: { all_embedded: pages.length },
+      };
+    } else {
+      // Index pages that need indexing (with cost optimization)
+      console.log("📄 Checking pages for indexing:", {
+        totalPages: pages.length,
+        pagesWithData: pages.filter((p) => p.data).length,
+        pagesNotEmbedded: pages.filter((p) => !p.embedded).length,
+        pagesAlreadyEmbedded: pages.filter((p) => p.embedded).length,
+        pageDetails: pages.map((p) => ({
+          url: p.url,
+          hasData: !!p.data,
+          dataLength: p.data?.length || 0,
+          embedded: p.embedded,
+          hash: p.hash,
+          willProcess: !!(p.data && !p.embedded),
+        })),
+      });
 
-    for (const page of pages) {
-      if (page.data && !page.embedded) {
+      // Use batch filtering to determine which pages actually need indexing
+      const pagesToIndex = await filterPagesNeedingIndexing(c.env, pages);
+
+      console.log("🔍 Indexing analysis:", {
+        totalPages: pages.length,
+        needIndexing: pagesToIndex.length,
+        skipped:
+          pages.length -
+          pagesToIndex.filter(
+            (p) =>
+              pages.find((page) => page.url === p.url)?.data &&
+              !pages.find((page) => page.url === p.url)?.embedded
+          ).length,
+        reasons: pagesToIndex.reduce((acc, p) => {
+          acc[p.reason] = (acc[p.reason] || 0) + 1;
+          return acc;
+        }, {} as Record<string, number>),
+      });
+
+      // Store indexing metrics for analytics
+      indexingMetrics = {
+        pagesSubmitted: pages?.length || 0,
+        pagesIndexed: pagesToIndex?.length || 0,
+        embeddingsSaved: (pages?.length || 0) - (pagesToIndex?.length || 0),
+        costOptimization: true,
+        reasons: pagesToIndex.reduce((acc, p) => {
+          acc[p.reason] = (acc[p.reason] || 0) + 1;
+          return acc;
+        }, {} as Record<string, number>),
+      };
+
+      // Index only pages that actually need it
+      for (const pageToIndex of pagesToIndex) {
+        const page = pages.find((p) => p.url === pageToIndex.url);
+        if (!page?.data) continue;
+
+        // Detect stub BEFORE any skip so we can force reindex or block bad content
+        const stubAnalysis = detectStubContent(page.data || "");
+        if (stubAnalysis.isStub) {
+          console.log(
+            "🚫 Detected stub/placeholder content – blocking indexing",
+            {
+              url: page.url,
+              signals: stubAnalysis.signals,
+            }
+          );
+          try {
+            await logEvent(c.env, userId, "stub_blocked", {
+              url: page.url,
+              signals: stubAnalysis.signals,
+              phase: "query",
+            });
+          } catch (_) {}
+          // Record reason in metrics
+          indexingMetrics.reasons["stub_blocked"] =
+            (indexingMetrics.reasons["stub_blocked"] || 0) + 1;
+          // Skip indexing this round; frontend should later resend real content.
+          continue;
+        }
+
+        // Additional check to skip if content is unchanged (extra safety)
+        const skipCheck = await shouldSkipIndexing(c.env, page.url, page.hash);
+        if (
+          skipCheck.skip &&
+          pageToIndex.reason !== "replace_stub" &&
+          pageToIndex.reason !== "upgrade_truncated"
+        ) {
+          console.log(
+            `⏭️ Skipping ${page.url} - ${skipCheck.reason} (hash: ${page.hash})`
+          );
+          continue;
+        }
+        if (
+          skipCheck.skip &&
+          (pageToIndex.reason === "replace_stub" ||
+            pageToIndex.reason === "upgrade_truncated")
+        ) {
+          console.log(
+            "♻️ Forcing reindex despite hash match due to heuristic",
+            {
+              url: page.url,
+              forcedReason: pageToIndex.reason,
+            }
+          );
+          try {
+            await logEvent(c.env, userId, "forced_reindex", {
+              url: page.url,
+              reason: pageToIndex.reason,
+              phase: "query",
+            });
+          } catch (_) {}
+          indexingMetrics.reasons[pageToIndex.reason] =
+            (indexingMetrics.reasons[pageToIndex.reason] || 0) + 1;
+        }
+
         console.log(
-          `🔄 Indexing page: ${page.url} (${page.data.length} chars)`
-        );
-
-        // Preprocess content - handle JSON wrapped content
+          `🔄 Indexing page: ${page.url} (${page.data.length} chars, reason: ${pageToIndex.reason})`
+        ); // Preprocess content - handle JSON wrapped content
         let processedContent = page.data;
         try {
-          // Check if content is JSON wrapped
           if (
             page.data.trim().startsWith("{") &&
             page.data.includes("textChunks")
@@ -183,7 +298,6 @@ memory.post("/query", authJwt(), async (c) => {
             }
           }
         } catch (e) {
-          // If JSON parsing fails, use original content
           console.log("📝 Using original content (not JSON wrapped)");
         }
 
@@ -198,7 +312,7 @@ memory.post("/query", authJwt(), async (c) => {
           console.error(`❌ Failed to index page: ${page.url}`, error);
         }
       }
-    }
+    } // Close the else block for pages needing work
   }
 
   // Get or create thread
@@ -234,7 +348,28 @@ memory.post("/query", authJwt(), async (c) => {
   const taskDetection = detectTask(query);
   console.log("🧪 Task detection:", taskDetection);
 
-  const contextText = buildContextPrompt(context);
+  let contextText = buildContextPrompt(context);
+  // Fallback: if no usable page chunks returned but request included fresh page data not embedded yet
+  if (
+    (!context.pageChunks || context.pageChunks.length === 0) &&
+    pages?.some((p) => p.data && !p.embedded)
+  ) {
+    const rawSupplement = pages
+      .filter(
+        (p) => typeof p.data === "string" && p.data.length > 0 && !p.embedded
+      )
+      .map(
+        (p) =>
+          `URL: ${p.url}\nCONTENT:\n${(p.data as string).substring(0, 4000)}`
+      )
+      .join("\n\n---\n\n");
+    if (rawSupplement.length > 0) {
+      console.log("🩹 Injecting raw page content fallback into context", {
+        pagesInjected: pages.filter((p) => p.data && !p.embedded).length,
+      });
+      contextText += `\n\nRaw Page Fallback (unindexed yet):\n${rawSupplement}`;
+    }
+  }
   console.log("📝 Final context for AI:", {
     contextLength: contextText.length,
     contextPreview: contextText.substring(0, 200) + "...",
@@ -369,6 +504,7 @@ memory.post("/query", authJwt(), async (c) => {
         threadId: currentThreadId,
         latencyMs,
         autoRequested,
+        indexing: indexingMetrics,
       }),
     ]);
 
@@ -424,17 +560,18 @@ memory.post("/query/stream", authJwt(), async (c) => {
       400
     );
   }
+  console.log("Parsed data", JSON.stringify(parseResult));
 
   const { query, threadId, model, pages } = parseResult.data;
   const requestedSpec = parseModelSpec(model);
   const autoRequestedStream =
     requestedSpec.provider === "auto" || requestedSpec.model === "auto";
-  console.log("🧾 (stream) Model request received", {
-    rawModelParam: model,
-    requestedProvider: requestedSpec.provider,
-    requestedModel: requestedSpec.model,
-    autoRequested: autoRequestedStream,
-  });
+  // console.log("🧾 (stream) Model request received", {
+  //   rawModelParam: model,
+  //   requestedProvider: requestedSpec.provider,
+  //   requestedModel: requestedSpec.model,
+  //   autoRequested: autoRequestedStream,
+  // });
   const promptTokens = estimateTokens(query);
 
   // Check usage limits
@@ -477,7 +614,7 @@ memory.post("/query/stream", authJwt(), async (c) => {
     );
   }
 
-  // Check for missing pages
+  // Pre-flight resync check (still synchronous). Indexing is deferred until after SSE starts.
   if (pages && pages.length > 0) {
     const pagesWithHash = pages.filter((p) => p.embedded && p.hash);
     if (pagesWithHash.length > 0) {
@@ -491,53 +628,10 @@ memory.post("/query/stream", authJwt(), async (c) => {
         });
       }
     }
-
-    // Index pages that need indexing (same as non-streaming route)
-    for (const page of pages) {
-      if (page.data && !page.embedded) {
-        console.log(
-          `🔄 Indexing page (streaming): ${page.url} (${page.data.length} chars)`
-        );
-
-        // Preprocess content - handle JSON wrapped content
-        let processedContent = page.data;
-        try {
-          // Check if content is JSON wrapped
-          if (
-            page.data.trim().startsWith("{") &&
-            page.data.includes("textChunks")
-          ) {
-            const parsed = JSON.parse(page.data);
-            if (parsed.textChunks && Array.isArray(parsed.textChunks)) {
-              processedContent = parsed.textChunks.join(" ");
-              console.log(
-                `🔧 Extracted content from JSON wrapper (streaming): ${processedContent.length} chars`
-              );
-            }
-          }
-        } catch (e) {
-          // If JSON parsing fails, use original content
-          console.log(
-            "📝 Using original content (not JSON wrapped, streaming)"
-          );
-        }
-
-        try {
-          await indexPage(c.env, {
-            url: page.url,
-            content: processedContent,
-            hash: page.hash,
-          });
-          console.log(`✅ Successfully indexed page (streaming): ${page.url}`);
-        } catch (error) {
-          console.error(
-            `❌ Failed to index page (streaming): ${page.url}`,
-            error
-          );
-        }
-      }
-    }
   }
+
+  // We'll build indexingMetrics inside the stream once we start sending events
+  let initialPages = pages || [];
 
   // Get or create thread
   let currentThreadId = threadId;
@@ -559,48 +653,16 @@ memory.post("/query/stream", authJwt(), async (c) => {
     tokensEst: promptTokens,
   });
 
-  // Retrieve context (no pre-retrieval heuristic capture; relies on post-response extraction)
-  const context = await retrieveContext(c.env, {
-    userId,
-    query,
-    threadId: currentThreadId,
-    pageUrls: pages?.map((p) => p.url),
-    maxPersonalMemories: 3,
-    personalMemoryThreshold: 0.6,
-  });
-  const taskDetection = detectTask(query);
-  console.log("🧪 Task detection (stream):", taskDetection);
-  const contextText = buildContextPrompt(context);
-  console.log("📝 Final context for AI (streaming):", {
-    contextLength: contextText.length,
-    contextPreview: contextText.substring(0, 200) + "...",
-    query: query,
-    hasPageChunks: context.pageChunks?.length || 0,
-    hasInteractions: context.interactions?.length || 0,
-    hasSummaries: context.threadSummaries?.length || 0,
-    personalMemoriesCount: context.personalMemories?.length || 0,
-  });
+  // Defer context retrieval & prompt build until after streaming starts (post-indexing)
+  let fullPrompt = "";
 
-  const fullPrompt = buildPrompt({
-    message: query,
-    context: {
-      selection: null,
-      page: contextText,
-      summary: null,
-      url: "",
-      title: "",
-      pageSummaries: context.pageSummaries || [],
-    } as any,
-    taskType: taskDetection.task,
-  });
-
-  console.log(
-    "🤖 Final prompt for AI (streaming):",
-    JSON.stringify({
-      promptLength: fullPrompt.length,
-      promptPreview: fullPrompt.substring(0, 300) + "...",
-    })
-  );
+  // console.log(
+  //   "🤖 Final prompt for AI (streaming):",
+  //   JSON.stringify({
+  //     promptLength: fullPrompt.length,
+  //     promptPreview: fullPrompt.substring(0, 300) + "...",
+  //   })
+  // );
 
   const started = Date.now();
   return honoStream(c, async (s) => {
@@ -611,10 +673,171 @@ memory.post("/query/stream", authJwt(), async (c) => {
     let resolvedProvider = requestedSpec.provider;
     let resolvedModel = requestedSpec.model;
     let firstMetadataReceived = false;
+    let indexingMetrics = {
+      pagesSubmitted: initialPages.length,
+      pagesIndexed: 0,
+      embeddingsSaved: 0,
+      costOptimization: true,
+      reasons: {} as Record<string, number>,
+    };
 
     await s.write(formatSSE("threadId", { threadId: currentThreadId }));
-    // Inform client early about content format for renderer selection
     await s.write(formatSSE("format", { format: "markdown" }));
+
+    // Perform deferred indexing with progress events
+    if (initialPages.length > 0) {
+      const candidates = initialPages.filter((p) => p.data && !p.embedded);
+      if (candidates.length === 0) {
+        indexingMetrics.reasons["all_embedded"] = candidates.length;
+      } else {
+        await s.write(
+          formatSSE("indexing_start", {
+            total: initialPages.length,
+            toIndexPotential: candidates.length,
+          })
+        );
+        const pagesToIndex = await filterPagesNeedingIndexing(
+          c.env,
+          initialPages
+        );
+        indexingMetrics.reasons = pagesToIndex.reduce((acc, p) => {
+          acc[p.reason] = (acc[p.reason] || 0) + 1;
+          return acc;
+        }, {} as Record<string, number>);
+        indexingMetrics.pagesIndexed = pagesToIndex.length;
+        indexingMetrics.embeddingsSaved =
+          candidates.length - pagesToIndex.length;
+        for (const pageToIndex of pagesToIndex) {
+          const page = initialPages.find((p) => p.url === pageToIndex.url);
+          if (!page?.data) continue;
+          await s.write(
+            formatSSE("indexing_page", {
+              url: page.url,
+              status: "started",
+              reason: pageToIndex.reason,
+              length: page.data.length,
+            })
+          );
+          const stubAnalysis = detectStubContent(page.data || "");
+          if (stubAnalysis.isStub) {
+            indexingMetrics.reasons["stub_blocked"] =
+              (indexingMetrics.reasons["stub_blocked"] || 0) + 1;
+            await s.write(
+              formatSSE("indexing_page", {
+                url: page.url,
+                status: "blocked",
+                signals: stubAnalysis.signals,
+              })
+            );
+            continue;
+          }
+          const skipCheck = await shouldSkipIndexing(
+            c.env,
+            page.url,
+            page.hash
+          );
+          if (
+            skipCheck.skip &&
+            pageToIndex.reason !== "replace_stub" &&
+            pageToIndex.reason !== "upgrade_truncated"
+          ) {
+            await s.write(
+              formatSSE("indexing_page", {
+                url: page.url,
+                status: "skipped",
+                reason: skipCheck.reason,
+                hash: page.hash,
+              })
+            );
+            continue;
+          }
+          try {
+            let processedContent = page.data;
+            if (
+              page.data.trim().startsWith("{") &&
+              page.data.includes("textChunks")
+            ) {
+              try {
+                const parsed = JSON.parse(page.data);
+                if (parsed.textChunks && Array.isArray(parsed.textChunks)) {
+                  processedContent = parsed.textChunks.join(" ");
+                }
+              } catch {}
+            }
+            await indexPage(c.env, {
+              url: page.url,
+              content: processedContent,
+              hash: page.hash,
+            });
+            await s.write(
+              formatSSE("indexing_page", {
+                url: page.url,
+                status: "done",
+                reason: pageToIndex.reason,
+              })
+            );
+          } catch (err) {
+            await s.write(
+              formatSSE("indexing_page", {
+                url: page.url,
+                status: "error",
+                error: err instanceof Error ? err.message : "unknown",
+              })
+            );
+          }
+        }
+        await s.write(formatSSE("indexing_complete", indexingMetrics));
+      }
+    }
+
+    // Retrieval & prompt build now (post-indexing)
+    const context = await retrieveContext(c.env, {
+      userId,
+      query,
+      threadId: currentThreadId,
+      pageUrls: initialPages.map((p) => p.url),
+      maxPersonalMemories: 3,
+      personalMemoryThreshold: 0.6,
+    });
+    const taskDetection = detectTask(query);
+    let contextText = buildContextPrompt(context);
+    if (
+      (!context.pageChunks || context.pageChunks.length === 0) &&
+      initialPages.some((p) => p.data && !p.embedded)
+    ) {
+      const supplement = initialPages
+        .filter(
+          (p) => typeof p.data === "string" && p.data.length > 0 && !p.embedded
+        )
+        .map(
+          (p) =>
+            `URL: ${p.url}\nCONTENT:\n${(p.data as string).substring(0, 4000)}`
+        )
+        .join("\n\n---\n\n");
+      if (supplement.length > 0) {
+        contextText += `\n\nRaw Page Fallback (unindexed yet):\n${supplement}`;
+        await s.write(
+          formatSSE("context_fallback", {
+            injectedPages: initialPages.filter((p) => p.data && !p.embedded)
+              .length,
+          })
+        );
+      }
+    }
+    fullPrompt = buildPrompt({
+      message: query,
+      context: {
+        selection: null,
+        page: contextText,
+        summary: null,
+        url: "",
+        title: "",
+        pageSummaries: context.pageSummaries || [],
+      } as any,
+      taskType: taskDetection.task,
+    });
+
+    // threadId & format already sent earlier
 
     console.log("🤖 (stream) Starting generation", {
       requestedProvider: requestedSpec.provider,
@@ -661,21 +884,21 @@ memory.post("/query/stream", authJwt(), async (c) => {
     const elapsed = Date.now() - started;
     const completionTokens = estimateTokens(responseContent);
 
-    console.log("✅ Streaming response completed:", {
-      responseLength: responseContent.length,
-      responsePreview: responseContent.substring(0, 200) + "...",
-      chunkCount,
-      outChars,
-      processingTime: elapsed,
-      estimatedTokens: completionTokens,
-      autoResolution: autoRequestedStream
-        ? {
-            requestedRaw: model,
-            finalProvider: resolvedProvider,
-            finalModel: resolvedModel,
-          }
-        : undefined,
-    });
+    // console.log("✅ Streaming response completed:", {
+    //   responseLength: responseContent.length,
+    //   responsePreview: responseContent.substring(0, 200) + "...",
+    //   chunkCount,
+    //   outChars,
+    //   processingTime: elapsed,
+    //   estimatedTokens: completionTokens,
+    //   autoResolution: autoRequestedStream
+    //     ? {
+    //         requestedRaw: model,
+    //         finalProvider: resolvedProvider,
+    //         finalModel: resolvedModel,
+    //       }
+    //     : undefined,
+    // });
 
     // Save assistant response
     await saveInteraction(c.env, {
@@ -684,6 +907,7 @@ memory.post("/query/stream", authJwt(), async (c) => {
       content: responseContent,
       tokensEst: completionTokens,
     });
+    console.log("Response", responseContent);
     // Optional per-request debug override via header
     if (c.req.header("x-memory-debug") === "1") {
       (c.env as any).MEMORY_EXTRACTION_DEBUG = "1";
@@ -704,12 +928,12 @@ memory.post("/query/stream", authJwt(), async (c) => {
           recentForExtraction
         )
       );
-      console.log("▶ scheduledInlineExtraction:queued", {
-        userId,
-        threadId: currentThreadId,
-        interactionsForExtraction: recentForExtraction.length,
-        mode: "stream",
-      });
+      // console.log("▶ scheduledInlineExtraction:queued", {
+      //   userId,
+      //   threadId: currentThreadId,
+      //   interactionsForExtraction: recentForExtraction.length,
+      //   mode: "stream",
+      // });
     } catch (e) {
       console.warn("Inline memory extraction (stream) scheduling failed", e);
     }
@@ -740,6 +964,7 @@ memory.post("/query/stream", authJwt(), async (c) => {
         chunkCount,
         elapsed,
         autoRequested: autoRequestedStream,
+        indexing: indexingMetrics,
       }),
     ]);
 
@@ -900,6 +1125,11 @@ memory.post("/indexPage", authJwt(), async (c) => {
   }
 
   const { url, data, hash } = parseResult.data;
+  console.log("📥 Manual page index request:", {
+    url,
+    dataLength: data.length,
+    hash,
+  });
 
   try {
     const result = await indexPage(c.env, {

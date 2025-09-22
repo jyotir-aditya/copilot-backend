@@ -669,6 +669,227 @@ export async function indexPage(
 }
 
 /**
+ * Check if page content is current based on hash (cost optimization)
+ */
+export async function isPageContentCurrent(
+  env: CloudflareBindings,
+  url: string,
+  newHash: string
+): Promise<boolean> {
+  const supabase = createClient(
+    env.SUPABASE_URL,
+    env.SUPABASE_SERVICE_ROLE_KEY,
+    { auth: { persistSession: false } }
+  );
+
+  const { data } = await supabase
+    .from("pages")
+    .select("hash")
+    .eq("url", url)
+    .single();
+
+  // If page exists and hash matches, content is current
+  return !!(data && data.hash === newHash);
+}
+
+/**
+ * Quick check if indexing should be completely skipped
+ */
+export async function shouldSkipIndexing(
+  env: CloudflareBindings,
+  url: string,
+  hash?: string
+): Promise<{ skip: boolean; reason: string }> {
+  if (!hash) {
+    return { skip: false, reason: "no_hash_provided" };
+  }
+
+  const isCurrent = await isPageContentCurrent(env, url, hash);
+
+  if (isCurrent) {
+    return { skip: true, reason: "content_unchanged" };
+  }
+
+  return { skip: false, reason: "content_changed_or_new" };
+}
+
+/**
+ * Heuristic detection of stub / placeholder content that should not be embedded.
+ */
+export function detectStubContent(raw: string): {
+  isStub: boolean;
+  signals: string[];
+} {
+  const signals: string[] = [];
+  const lowered = raw.toLowerCase();
+  const trimmed = raw.trim();
+
+  // Core hard indicators
+  if (trimmed.length === 0) signals.push("empty");
+  if (trimmed.length < 40) signals.push("very_short"); // tighten short threshold
+
+  const stubPhrases = [
+    "stub: original page content unavailable",
+    "force re-index",
+    "content unavailable",
+    "placeholder",
+    "temporary stub",
+  ];
+  for (const phrase of stubPhrases) {
+    if (lowered.includes(phrase)) signals.push(`phrase:${phrase}`);
+  }
+
+  // Low character variety ONLY meaningful for very short blobs; real articles (even bilingual) get variety naturally
+  if (trimmed.length > 0 && trimmed.length < 160) {
+    const uniqueChars = new Set(trimmed.split(""));
+    if (uniqueChars.size / Math.max(1, trimmed.length) < 0.12) {
+      signals.push("low_char_variety");
+    }
+  }
+
+  // Determine stub: must have at least one strong signal (empty/very_short/phrase) – low_char_variety alone is insufficient
+  const strongSignals = signals.filter(
+    (s) => ["empty", "very_short"].includes(s) || s.startsWith("phrase:")
+  );
+  const isStub = strongSignals.length > 0; // drop pure low_char_variety classification
+  return { isStub, signals };
+}
+
+/**
+ * Fetch minimal page info + a sample chunk to decide if stored content looks like a stub.
+ */
+export async function detectStubPage(
+  env: CloudflareBindings,
+  url: string
+): Promise<{ isStub: boolean; reason?: string; chunkId?: string }> {
+  const supabase = createClient(
+    env.SUPABASE_URL,
+    env.SUPABASE_SERVICE_ROLE_KEY,
+    { auth: { persistSession: false } }
+  );
+  // Get one chunk for that URL
+  const { data: chunk, error } = await supabase
+    .from("page_chunks")
+    .select("id, content")
+    .eq("url", url)
+    .limit(1)
+    .single();
+  if (error || !chunk) return { isStub: false };
+  const analysis = detectStubContent(chunk.content || "");
+  if (analysis.isStub) {
+    return {
+      isStub: true,
+      reason: analysis.signals.join(","),
+      chunkId: chunk.id,
+    };
+  }
+  return { isStub: false };
+}
+
+/**
+ * Batch check which pages need indexing (cost optimization)
+ */
+export async function filterPagesNeedingIndexing(
+  env: CloudflareBindings,
+  pages: Array<{ url: string; hash?: string; embedded: boolean; data?: string }>
+): Promise<Array<{ url: string; reason: string }>> {
+  const supabase = createClient(
+    env.SUPABASE_URL,
+    env.SUPABASE_SERVICE_ROLE_KEY,
+    { auth: { persistSession: false } }
+  );
+
+  const pagesToCheck = pages.filter((p) => p.data && !p.embedded && p.hash);
+
+  if (pagesToCheck.length === 0) {
+    return pages
+      .filter((p) => p.data && !p.embedded)
+      .map((p) => ({ url: p.url, reason: "no_hash_check" }));
+  }
+
+  // Batch check existing hashes + lengths & a sample chunk for stub detection
+  const { data: existingPages } = await supabase
+    .from("pages")
+    .select("url, hash, id")
+    .in(
+      "url",
+      pagesToCheck.map((p) => p.url)
+    );
+
+  // Preload one chunk per page for heuristics
+  let existingChunks: { url: string; content: string }[] = [];
+  if (existingPages && existingPages.length > 0) {
+    const { data: chunkSamples } = await supabase
+      .from("page_chunks")
+      .select("url, content")
+      .in(
+        "url",
+        existingPages.map((p) => p.url)
+      )
+      .limit(existingPages.length * 2); // light sample
+    existingChunks = chunkSamples || [];
+  }
+
+  const existingMap = new Map(existingPages?.map((p) => [p.url, p.hash]) || []);
+  const chunkSampleMap = new Map<string, string>();
+  for (const ch of existingChunks) {
+    if (!chunkSampleMap.has(ch.url))
+      chunkSampleMap.set(ch.url, ch.content || "");
+  }
+
+  const needsIndexing = pages.filter((page) => {
+    if (!page.data || page.embedded) return false;
+
+    if (!page.hash) return true; // No hash = needs indexing
+
+    const existingHash = existingMap.get(page.url);
+    if (!existingHash) return true; // brand new
+    if (existingHash !== page.hash) return true; // content changed hash
+
+    // Hash matches — add heuristics to detect stub upgrade scenario
+    const sample = chunkSampleMap.get(page.url) || "";
+    const stubCheck = detectStubContent(sample);
+    if (stubCheck.isStub) return true; // force reindex to replace stub
+
+    // If provided data is substantially longer than stored sample (possible previously truncated/stub)
+    if (
+      page.data &&
+      sample &&
+      page.data.length > sample.length * 2 &&
+      sample.length < 1200
+    ) {
+      return true; // upgrade truncated content
+    }
+    return false; // skip indexing
+  });
+
+  return needsIndexing.map((p) => {
+    const existingHash = existingMap.get(p.url);
+    let reason = "new_page";
+
+    if (existingHash && existingHash !== p.hash) {
+      reason = "content_changed";
+    } else if (!p.hash) {
+      reason = "no_hash_provided";
+    } else {
+      // Additional reasons for forced reindex
+      const sample = chunkSampleMap.get(p.url) || "";
+      const stubCheck = detectStubContent(sample);
+      if (stubCheck.isStub) reason = "replace_stub";
+      else if (
+        p.data &&
+        sample &&
+        p.data.length > sample.length * 2 &&
+        sample.length < 1200
+      )
+        reason = "upgrade_truncated";
+    }
+
+    return { url: p.url, reason };
+  });
+}
+
+/**
  * Check which pages are missing embeddings (enhanced for resync protocol)
  */
 export async function checkMissingPages(
