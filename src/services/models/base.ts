@@ -70,7 +70,7 @@ export function resolveProvider(spec?: string): {
   if (provider === "auto") {
     provider = "gemini";
     if (!model || model === "auto") {
-      model = "gemini-2.0-flash-lite";
+      model = "gemini-2.0-flash";
     }
   }
   const adapter = getProvider(provider);

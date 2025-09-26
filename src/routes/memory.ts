@@ -1365,6 +1365,9 @@ CONTEXT METADATA:
 `;
     contextText = metadata + contextText;
   }
+  console.log("🗂 Built context prompt:", {
+    contextText
+  });
 
   return contextText;
 }

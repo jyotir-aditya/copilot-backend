@@ -1,6 +1,7 @@
+import { GoogleGenerativeAI } from "@google/generative-ai";
 import type { CloudflareBindings } from "../types";
 
-export type EmbeddingProvider = "openai" | "voyage";
+export type EmbeddingProvider = "openai" | "voyage" | "gemini";
 
 export interface EmbeddingResponse {
   embedding: number[];
@@ -13,6 +14,11 @@ export interface ChunkResult {
   startOffset: number;
   endOffset: number;
   index: number;
+}
+
+interface GenerateEmbeddingOptions {
+  provider?: EmbeddingProvider;
+  allowFallback?: boolean;
 }
 
 interface OpenAIEmbeddingResponse {
@@ -56,10 +62,34 @@ function getEmbeddingProvider(env: CloudflareBindings): EmbeddingProvider {
       env.OPENAI_API_KEY.substring(0, 8) + "..."
     );
     return "openai";
+  } else if (env.GEMINI_API_KEY) {
+    console.log("🌟 Using Gemini for embeddings - API key detected");
+    console.log("Gemini API Key length:", env.GEMINI_API_KEY.length);
+    console.log(
+      "Gemini API Key prefix:",
+      env.GEMINI_API_KEY.substring(0, 8) + "..."
+    );
+    return "gemini";
   } else {
     throw new Error(
-      "No embedding provider configured. Set either VOYAGE_API_KEY or OPENAI_API_KEY"
+      "No embedding provider configured. Set VOYAGE_API_KEY, OPENAI_API_KEY, or GEMINI_API_KEY"
     );
+  }
+}
+
+function isProviderAvailable(
+  env: CloudflareBindings,
+  provider: EmbeddingProvider
+): boolean {
+  switch (provider) {
+    case "voyage":
+      return Boolean(env.VOYAGE_API_KEY);
+    case "openai":
+      return Boolean(env.OPENAI_API_KEY);
+    case "gemini":
+      return Boolean(env.GEMINI_API_KEY);
+    default:
+      return false;
   }
 }
 
@@ -169,24 +199,161 @@ async function generateOpenAIEmbedding(
   };
 }
 
+const DEFAULT_GEMINI_EMBED_MODEL = "text-embedding-004";
+
+function resolveGeminiModelId(env: CloudflareBindings): string {
+  const configured = (env as any).GEMINI_EMBEDDING_MODEL;
+  if (typeof configured === "string" && configured.trim().length > 0) {
+    return configured.trim();
+  }
+  return DEFAULT_GEMINI_EMBED_MODEL;
+}
+
+async function generateGeminiEmbedding(
+  env: CloudflareBindings,
+  text: string
+): Promise<EmbeddingResponse> {
+  if (!env.GEMINI_API_KEY) {
+    throw new Error("GEMINI_API_KEY is not configured");
+  }
+
+  const modelId = resolveGeminiModelId(env);
+
+  console.log("🌟 Gemini embedding request:", {
+    model: modelId,
+    textLength: text.length,
+    textPreview: text.substring(0, 100) + "...",
+  });
+
+  try {
+    const client = new GoogleGenerativeAI(env.GEMINI_API_KEY);
+    const model = client.getGenerativeModel({ model: modelId });
+    const response = await (model as any).embedContent({
+      content: { parts: [{ text }] },
+    });
+
+    const embedding = response?.embedding?.values as number[] | undefined;
+    if (!embedding || !Array.isArray(embedding)) {
+      throw new Error("Invalid embedding response from Gemini");
+    }
+
+    console.log("✅ Gemini embedding success:", {
+      embeddingDimensions: embedding.length,
+    });
+
+    return {
+      embedding,
+      tokens: estimateTokens(text),
+      provider: "gemini",
+    };
+  } catch (error: any) {
+    const message = error?.message || String(error);
+    console.error("❌ Gemini embedding error:", message);
+    throw new Error(`Gemini embedding error: ${message}`);
+  }
+}
+
+async function generateGeminiEmbeddingsBatch(
+  env: CloudflareBindings,
+  texts: string[]
+): Promise<EmbeddingResponse[]> {
+  if (!env.GEMINI_API_KEY) {
+    throw new Error("GEMINI_API_KEY is not configured");
+  }
+
+  if (texts.length === 0) {
+    return [];
+  }
+
+  const modelId = resolveGeminiModelId(env);
+
+  console.log("🌟 Gemini batch embedding request:", {
+    model: modelId,
+    textCount: texts.length,
+  });
+
+  try {
+    const client = new GoogleGenerativeAI(env.GEMINI_API_KEY);
+    const model = client.getGenerativeModel({ model: modelId });
+
+    const embeddings = await Promise.all(
+      texts.map(async (text, index) => {
+        const response = await (model as any).embedContent({
+          content: { parts: [{ text }] },
+        });
+
+        const embedding = response?.embedding?.values as number[] | undefined;
+        if (!embedding || !Array.isArray(embedding)) {
+          throw new Error(
+            `Invalid embedding response from Gemini for index ${index}`
+          );
+        }
+
+        return {
+          embedding,
+          tokens: estimateTokens(text),
+          provider: "gemini" as EmbeddingProvider,
+        };
+      })
+    );
+
+    console.log("✅ Gemini batch embedding success:", {
+      embeddingCount: embeddings.length,
+    });
+
+    return embeddings;
+  } catch (error: any) {
+    const message = error?.message || String(error);
+    console.error("❌ Gemini batch embedding error:", message);
+    throw new Error(`Gemini batch embedding error: ${message}`);
+  }
+}
+
 /**
  * Generate embeddings using the configured provider
  */
 export async function generateEmbedding(
   env: CloudflareBindings,
-  text: string
+  text: string,
+  options: GenerateEmbeddingOptions = {}
 ): Promise<EmbeddingResponse> {
-  const provider = getEmbeddingProvider(env);
+  const preferredProvider = options.provider;
+  const allowFallback = options.allowFallback ?? true;
+
+  if (preferredProvider && !isProviderAvailable(env, preferredProvider)) {
+    throw new Error(
+      `${preferredProvider} embedding provider requested but not configured`
+    );
+  }
+
+  const provider = preferredProvider ?? getEmbeddingProvider(env);
 
   console.log(`📡 Generating embedding using ${provider} provider`);
-
-  switch (provider) {
-    case "voyage":
-      return generateVoyageEmbedding(env, text);
-    case "openai":
-      return generateOpenAIEmbedding(env, text);
-    default:
-      throw new Error(`Unsupported embedding provider: ${provider}`);
+  try {
+    switch (provider) {
+      case "voyage":
+        return await generateVoyageEmbedding(env, text);
+      case "openai":
+        return await generateOpenAIEmbedding(env, text);
+      case "gemini":
+        return await generateGeminiEmbedding(env, text);
+      default:
+        throw new Error(`Unsupported embedding provider: ${provider}`);
+    }
+  } catch (error) {
+    if (
+      allowFallback &&
+      !preferredProvider &&
+      provider === "voyage" &&
+      env.GEMINI_API_KEY
+    ) {
+      console.warn(
+        "⚠️ Voyage embedding failed, attempting Gemini fallback",
+        error instanceof Error ? error.message : error
+      );
+      return generateGeminiEmbedding(env, text);
+    }
+    throw error;
   }
 }
 
@@ -326,14 +493,26 @@ export async function generateEmbeddingsBatch(
   console.log(
     `📡 Generating batch embeddings using ${provider} provider for ${texts.length} texts`
   );
-
-  switch (provider) {
-    case "voyage":
-      return generateVoyageEmbeddingsBatch(env, texts);
-    case "openai":
-      return generateOpenAIEmbeddingsBatch(env, texts);
-    default:
-      throw new Error(`Unsupported embedding provider: ${provider}`);
+  try {
+    switch (provider) {
+      case "voyage":
+        return await generateVoyageEmbeddingsBatch(env, texts);
+      case "openai":
+        return await generateOpenAIEmbeddingsBatch(env, texts);
+      case "gemini":
+        return await generateGeminiEmbeddingsBatch(env, texts);
+      default:
+        throw new Error(`Unsupported embedding provider: ${provider}`);
+    }
+  } catch (error) {
+    if (provider === "voyage" && env.GEMINI_API_KEY) {
+      console.warn(
+        "⚠️ Voyage batch embedding failed, attempting Gemini fallback",
+        error instanceof Error ? error.message : error
+      );
+      return generateGeminiEmbeddingsBatch(env, texts);
+    }
+    throw error;
   }
 }
 
@@ -407,7 +586,11 @@ export function estimateTokens(text: string): number {
  */
 export function cosineSimilarity(a: number[], b: number[]): number {
   if (a.length !== b.length) {
-    throw new Error("Vectors must have the same length");
+    console.warn("Embedding dimension mismatch", {
+      vectorALength: a.length,
+      vectorBLength: b.length,
+    });
+    return 0;
   }
 
   let dotProduct = 0;

@@ -1114,7 +1114,8 @@ export async function savePersonalMemory(
   );
 
   // Generate embedding for the memory
-  const { embedding } = await generateEmbedding(env, content);
+  const { embedding, provider } = await generateEmbedding(env, content);
+  const embeddingLength = embedding.length;
 
   // Check for similar existing memories
   const { data: existing } = await supabase
@@ -1126,10 +1127,59 @@ export async function savePersonalMemory(
   if (existing) {
     // Find similar memory (>0.9 similarity)
     for (const memory of existing) {
-      const similarity = cosineSimilarity(
-        embedding,
-        JSON.parse(memory.embedding as string)
-      );
+      let existingEmbedding: number[] | undefined;
+      try {
+        const parsed = JSON.parse(memory.embedding as string);
+        if (Array.isArray(parsed)) {
+          existingEmbedding = parsed as number[];
+        }
+      } catch (error) {
+        console.warn("Failed to parse existing personal memory embedding", {
+          memoryId: memory.id,
+          error,
+        });
+      }
+
+      if (!existingEmbedding) {
+        continue;
+      }
+
+      if (provider && existingEmbedding.length !== embeddingLength) {
+        try {
+          const { embedding: migratedEmbedding } = await generateEmbedding(
+            env,
+            memory.content,
+            { provider, allowFallback: false }
+          );
+          existingEmbedding = migratedEmbedding;
+          await supabase
+            .from("personal_memory")
+            .update({ embedding: JSON.stringify(migratedEmbedding) })
+            .eq("id", memory.id);
+        } catch (migrationError) {
+          console.warn("Failed to migrate personal memory embedding", {
+            memoryId: memory.id,
+            originalLength: existingEmbedding.length,
+            targetLength: embeddingLength,
+            provider,
+            error:
+              migrationError instanceof Error
+                ? migrationError.message
+                : migrationError,
+          });
+        }
+      }
+
+      if (existingEmbedding.length !== embeddingLength) {
+        console.warn("Skipping similarity due to dimension mismatch", {
+          memoryId: memory.id,
+          storedLength: existingEmbedding.length,
+          targetLength: embeddingLength,
+        });
+        continue;
+      }
+
+      const similarity = cosineSimilarity(embedding, existingEmbedding);
       if (similarity > 0.9) {
         // Update existing memory
         const { data: updated, error } = await supabase
