@@ -8,6 +8,7 @@ import {
   getTodayUsageKV,
   getUserPlan,
 } from "../services/limits";
+import { savePersonalMemory } from "../services/memory";
 import { logEvent, logUsage } from "../services/logging";
 import { buildPrompt, streamText, generateText } from "../services/models";
 import { parseModelSpec } from "../services/models/base";
@@ -98,7 +99,11 @@ memory.post("/query", authJwt(), async (c) => {
       requests: todayUsage.requests,
     });
     return c.json(
-      { status: "error", error: "Daily request limit exceeded" },
+      {
+        status: "error",
+        error: "Daily request limit exceeded",
+        code: "RATE_LIMIT",
+      },
       429
     );
   }
@@ -109,7 +114,11 @@ memory.post("/query", authJwt(), async (c) => {
       promptTokens,
     });
     return c.json(
-      { status: "error", error: "Max tokens per request exceeded" },
+      {
+        status: "error",
+        error: "Max tokens per request exceeded",
+        code: "RATE_LIMIT",
+      },
       429
     );
   }
@@ -121,7 +130,11 @@ memory.post("/query", authJwt(), async (c) => {
       requested: promptTokens,
     });
     return c.json(
-      { status: "error", error: "Daily token limit exceeded" },
+      {
+        status: "error",
+        error: "Daily token limit exceeded",
+        code: "RATE_LIMIT",
+      },
       429
     );
   }
@@ -442,6 +455,27 @@ memory.post("/query", authJwt(), async (c) => {
         : undefined,
     });
 
+    // Guard: if model returned empty response, do not save interaction; return structured error
+    if (!responseText || responseText.trim().length === 0) {
+      await logEvent(c.env, userId, "empty_assistant_response", {
+        provider: resolvedSpec.provider,
+        model: resolvedSpec.model,
+        threadId: currentThreadId,
+      });
+      return c.json(
+        {
+          status: "error",
+          code: "EMPTY_RESPONSE",
+          error:
+            "The model returned no content. Please try again or switch model.",
+          threadId: currentThreadId,
+          provider: resolvedSpec.provider,
+          model: resolvedSpec.model,
+        },
+        502
+      );
+    }
+
     // Save assistant response
     await saveInteraction(c.env, {
       threadId: currentThreadId,
@@ -529,12 +563,24 @@ memory.post("/query", authJwt(), async (c) => {
       autoRequested,
     });
 
+    const message =
+      (error && (error as any).message) ||
+      (typeof error === "string" ? error : "Unknown error");
+    const code = (error && (error as any).code) || "UPSTREAM_ERROR";
     return c.json(
       {
         status: "error",
-        error: error instanceof Error ? error.message : "Unknown error",
+        code,
+        error: message,
+        threadId: currentThreadId,
+        provider: requestedSpec.provider,
+        model: requestedSpec.model,
+        retryable:
+          code === "insufficient_quota" ||
+          code === "rate_limit_exceeded" ||
+          code === "UPSTREAM_ERROR",
       },
-      500
+      502
     );
   }
 });
@@ -586,7 +632,11 @@ memory.post("/query/stream", authJwt(), async (c) => {
       requests: todayUsage.requests,
     });
     return c.json(
-      { error: "Daily request limit exceeded", code: "RATE_LIMIT" },
+      {
+        status: "error",
+        error: "Daily request limit exceeded",
+        code: "RATE_LIMIT",
+      },
       429
     );
   }
@@ -597,7 +647,11 @@ memory.post("/query/stream", authJwt(), async (c) => {
       promptTokens,
     });
     return c.json(
-      { error: "Max tokens per request exceeded", code: "RATE_LIMIT" },
+      {
+        status: "error",
+        error: "Max tokens per request exceeded",
+        code: "RATE_LIMIT",
+      },
       429
     );
   }
@@ -609,7 +663,11 @@ memory.post("/query/stream", authJwt(), async (c) => {
       requested: promptTokens,
     });
     return c.json(
-      { error: "Daily token limit exceeded", code: "RATE_LIMIT" },
+      {
+        status: "error",
+        error: "Daily token limit exceeded",
+        code: "RATE_LIMIT",
+      },
       429
     );
   }
@@ -673,6 +731,8 @@ memory.post("/query/stream", authJwt(), async (c) => {
     let resolvedProvider = requestedSpec.provider;
     let resolvedModel = requestedSpec.model;
     let firstMetadataReceived = false;
+    let streamError: any = null;
+    let streamErrorPayload: any = null;
     let indexingMetrics = {
       pagesSubmitted: initialPages.length,
       pagesIndexed: 0,
@@ -876,13 +936,70 @@ memory.post("/query/stream", authJwt(), async (c) => {
       },
       async (err) => {
         console.error("❌ (stream) Error during generation", err);
-        await s.write(formatSSE("error", { error: err, code: "STREAM_ERROR" }));
+        streamError = err;
+        let errorPayload: any = { message: "Unknown error", code: "unknown" };
+        if (err && typeof err === "object") {
+          if ((err as any).error && typeof (err as any).error === "object") {
+            // OpenAI style
+            errorPayload = {
+              message: (err as any).error.message || "Upstream error",
+              code:
+                (err as any).error.code ||
+                (err as any).error.type ||
+                "upstream_error",
+              details: (err as any).error,
+            };
+          } else if ((err as any).message) {
+            errorPayload = {
+              message: (err as any).message,
+              code: (err as any).code || "upstream_error",
+            };
+          }
+        } else if (typeof err === "string") {
+          errorPayload = { message: err, code: "upstream_error" };
+        }
+        streamErrorPayload = errorPayload;
+        await s.write(formatSSE("error", errorPayload));
       },
       model
     );
 
     const elapsed = Date.now() - started;
     const completionTokens = estimateTokens(responseContent);
+
+    // If upstream error or empty response occurred, do not save assistant response, do not schedule memory extraction, do not bump usage.
+    if (streamError) {
+      try {
+        await logEvent(c.env, userId, "query_stream_error", {
+          provider: resolvedProvider,
+          model: resolvedModel,
+          requestedProvider: requestedSpec.provider,
+          requestedModel: requestedSpec.model,
+          rawModelParam: model,
+          threadId: currentThreadId,
+          error: streamErrorPayload || { message: String(streamError) },
+        });
+      } catch {}
+      await s.write(formatSSE("done", { error: true }));
+      return; // early exit after emitting error + done
+    }
+
+    if (!responseContent || responseContent.trim().length === 0) {
+      await logEvent(c.env, userId, "empty_assistant_response", {
+        provider: resolvedProvider,
+        model: resolvedModel,
+        threadId: currentThreadId,
+      });
+      await s.write(
+        formatSSE("error", {
+          code: "EMPTY_RESPONSE",
+          message:
+            "The model returned no content. Please try again or switch model.",
+        })
+      );
+      await s.write(formatSSE("done", { error: true }));
+      return;
+    }
 
     // console.log("✅ Streaming response completed:", {
     //   responseLength: responseContent.length,
@@ -1331,6 +1448,90 @@ memory.get("/memory/personal", authJwt(), async (c) => {
   return c.json({ status: "success", memories: data || [] });
 });
 
+/**
+ * POST /api/memory/extract
+ * Request: { text: string, model?: string }
+ * Behavior: Runs focused extraction on user-provided freeform text to harvest durable personal memories.
+ * Response: {
+ *   status: "success",
+ *   extracted: Array<{ content: string; category: string; confidence: number }> ,
+ *   saved: number,
+ *   usage?: { promptTokens: number; responseTokens: number }
+ * }
+ */
+memory.post("/memory/extract", authJwt(), async (c) => {
+  const userId = c.get("userId");
+  const body = await c.req.json().catch(() => ({}));
+  const { text, model } = body || {};
+  if (!text || typeof text !== "string" || text.trim().length < 8) {
+    return c.json(
+      { status: "error", error: "text field (>=8 chars) required" },
+      400
+    );
+  }
+
+  const extractionModel =
+    model || c.env.MEMORY_EXTRACTION_MODEL || "gemini-2.0-flash-lite";
+
+  const prompt = `Extract durable first-person personal memories from ONLY this user text.\nReturn JSON array: [{"content":"string","category":"preference|fact|habit|note","confidence":0-1}]\nRules: no questions, no ephemeral states, no browsing/page/url mentions, only lasting preferences, habits, or facts. Text:\n${text.slice(
+    0,
+    4000
+  )}\nJSON:`;
+
+  let raw = "";
+  try {
+    const result = await generateText(c.env, prompt, extractionModel, {
+      temperature: 0,
+    });
+    raw = result.text || "";
+  } catch (e) {
+    return c.json({ status: "error", error: "model_generation_failed" }, 500);
+  }
+
+  function normalizeJSON(raw: string) {
+    let cleaned = raw.trim();
+    cleaned = cleaned.replace(/^```(json)?/i, "").replace(/```$/i, "");
+    cleaned = cleaned.replace(/,\s*(\]|\})/g, "$1");
+    return cleaned;
+  }
+  let parsed: any[] = [];
+  try {
+    const cleaned = normalizeJSON(raw);
+    const candidate = JSON.parse(cleaned);
+    if (Array.isArray(candidate)) parsed = candidate;
+  } catch {}
+
+  const extracted = parsed
+    .map((p) => ({
+      content: String(p.content || "").trim(),
+      category: ["preference", "fact", "habit", "note"].includes(p.category)
+        ? p.category
+        : "note",
+      confidence: typeof p.confidence === "number" ? p.confidence : 0.5,
+    }))
+    .filter((p) => p.content.length >= 8 && p.confidence >= 0.6)
+    .slice(0, 10);
+
+  // Save memories with internal dedupe using savePersonalMemory (similar to inline extraction)
+  let saved = 0;
+  for (const mem of extracted) {
+    try {
+      await savePersonalMemory(c.env, userId, mem.content, mem.category);
+      saved += 1;
+    } catch (e) {
+      // ignore individual failures
+    }
+  }
+
+  await logEvent(c.env, userId, "memory_extract", {
+    providedLength: text.length,
+    extracted: extracted.length,
+    saved,
+    model: extractionModel,
+  });
+
+  return c.json({ status: "success", extracted, saved });
+});
 /**
  * DELETE /api/memory/personal/:id - Delete a personal memory
  */

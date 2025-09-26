@@ -204,3 +204,100 @@ Check your Cloudflare Workers logs for these events.
 ---
 
 **Summary**: Your frontend should work without changes! The backend now supports your thread ID format and auto-creates threads when needed. Just run the database migration and add the OpenAI API key.
+
+## Error handling guide (frontend)
+
+The backend now standardizes errors for both non‑streaming JSON and streaming SSE. Follow this to give clear UX and avoid saving bad content:
+
+1. Non‑streaming `/api/query` errors (HTTP 4xx/5xx)
+
+- JSON shape: `{ status: "error", code?: string, error: string, threadId?: string, provider?: string, model?: string, retryable?: boolean }`
+- Known codes:
+  - `RATE_LIMIT` → show "Daily limit reached". Offer upgrade or retry tomorrow.
+  - `UPSTREAM_ERROR` → show "Model error, try again". Provide a retry button.
+  - `EMPTY_RESPONSE` (HTTP 502) → show "No content from model". Offer retry/switch model.
+- Frontend rules:
+  - Do NOT append an assistant message when `status === "error"`.
+  - Keep the user's message (already saved by backend).
+  - Optionally render an inline error chip and a Retry action.
+
+2. Streaming `/api/query/stream` SSE events
+
+- Normal flow:
+  - `threadId` → store it
+  - optional `indexing_*` progress events
+  - `metadata` → resolved model info
+  - multiple `chunk` events
+  - `done` with `{ usage, threadId }`
+- Error flow:
+  - Emits `error` event with `{ code, message, details? }`
+  - Immediately followed by `done` with `{ error: true }`
+- Frontend rules:
+  - If an `error` event arrives, stop accumulating chunks and DO NOT create an assistant message.
+  - Show a friendly error banner using `message` and map `code`:
+    - `upstream_error` | `unknown` → "Model error, try again"
+    - `rate_limit_exceeded` | `insufficient_quota` → "Limit reached"
+    - `EMPTY_RESPONSE` → "No content from model"
+  - When `done.error === true`, finalize the UI without saving assistant text.
+
+3. Memory extraction safety on errors
+
+- Backend never runs personal memory extraction when streaming errors occur or when the response is empty.
+- Frontend should not call any memory endpoints based on a failed query response.
+
+4. Recommended UI patterns
+
+- Single place to render errors above the composer.
+- Provide "Retry" and "Switch model" quick actions.
+- Keep the user message in the thread for context; do not add an assistant bubble on errors.
+
+5. Minimal SSE client skeleton
+
+```ts
+const es = new EventSource(url, { withCredentials: true });
+let acc = "";
+let failed = false;
+
+es.addEventListener("chunk", (e) => {
+  if (failed) return;
+  const { text } = JSON.parse((e as MessageEvent).data);
+  acc += text;
+  // update streaming bubble UI
+});
+
+es.addEventListener("error", (e) => {
+  failed = true;
+  const payload = JSON.parse((e as MessageEvent).data);
+  showError(mapCodeToMessage(payload.code, payload.message));
+});
+
+es.addEventListener("done", (e) => {
+  const payload = JSON.parse((e as MessageEvent).data);
+  if (payload.error) {
+    // do not append assistant message
+  } else {
+    appendAssistant(acc);
+  }
+  es.close();
+});
+```
+
+6. Mapping helper
+
+```ts
+function mapCodeToMessage(code?: string, fallback?: string) {
+  switch (code) {
+    case "RATE_LIMIT":
+    case "rate_limit_exceeded":
+      return "You’ve hit the rate limit. Please wait and try again.";
+    case "insufficient_quota":
+      return "Quota exhausted for this model. Try another model or later.";
+    case "EMPTY_RESPONSE":
+      return "The model returned no content. Please try again.";
+    case "UPSTREAM_ERROR":
+    case "upstream_error":
+    default:
+      return fallback || "Something went wrong while generating a response.";
+  }
+}
+```
