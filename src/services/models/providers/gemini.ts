@@ -4,7 +4,7 @@ import { ProviderAdapter } from "../base";
 
 const GEMINI_DEFAULT_MODEL = "gemini-2.0-flash-lite";
 
-function getGeminiModel(env: CloudflareBindings, model: string) {
+export function getGeminiModel(env: CloudflareBindings, model: string) {
   const client = new GoogleGenerativeAI(env.GEMINI_API_KEY);
   const systemInstruction = `You are an intelligent AI assistant leveraging provided structured context.`;
   const generationConfig = {

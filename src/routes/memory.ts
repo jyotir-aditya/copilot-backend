@@ -9,6 +9,7 @@ import {
   getUserPlan,
 } from "../services/limits";
 import { savePersonalMemory } from "../services/memory";
+import { generateEmbedding } from "../services/embedding";
 import { logEvent, logUsage } from "../services/logging";
 import { buildPrompt, streamText, generateText } from "../services/models";
 import { parseModelSpec } from "../services/models/base";
@@ -1366,7 +1367,7 @@ CONTEXT METADATA:
     contextText = metadata + contextText;
   }
   console.log("🗂 Built context prompt:", {
-    contextText
+    contextText,
   });
 
   return contextText;
@@ -1562,4 +1563,228 @@ memory.delete("/memory/personal/:id", authJwt(), async (c) => {
     return c.json({ status: "error", error: delErr.message }, 500);
   }
   return c.json({ status: "success", deleted: id });
+});
+
+/**
+ * POST /api/memory/personal - Create a new personal memory (enhanced for agent mode)
+ */
+memory.post("/memory/personal", authJwt(), async (c) => {
+  const userId = c.get("userId");
+  const body = await c.req.json().catch(() => ({}));
+
+  const {
+    content,
+    memory_type,
+    category,
+    importance,
+    tags,
+    source,
+    related_thread_id,
+    related_url,
+  } = body;
+
+  if (!content || typeof content !== "string" || content.trim().length < 3) {
+    return c.json(
+      { status: "error", error: "content field (>=3 chars) required" },
+      400
+    );
+  }
+
+  try {
+    const supabase = createClient(
+      c.env.SUPABASE_URL,
+      c.env.SUPABASE_SERVICE_ROLE_KEY,
+      { auth: { persistSession: false } }
+    );
+
+    // Generate embedding
+    const embeddingResponse = await generateEmbedding(c.env, content);
+
+    // Insert memory
+    const { data, error } = await supabase
+      .from("personal_memory")
+      .insert({
+        user_id: userId,
+        content: content.trim(),
+        category: category || "note",
+        memory_type: memory_type || "fact",
+        embedding: JSON.stringify(embeddingResponse.embedding), // Store as JSON string
+        importance: importance || 5,
+        tags: tags || null,
+        source: source || "user_input",
+        related_thread_id: related_thread_id || null,
+        related_url: related_url || null,
+        first_seen: new Date().toISOString(),
+        last_seen: new Date().toISOString(),
+      })
+      .select()
+      .single();
+
+    if (error) {
+      throw error;
+    }
+
+    await logEvent(c.env, userId, "memory_created", {
+      memory_type,
+      category,
+      importance,
+    });
+
+    return c.json({ status: "success", memory: data });
+  } catch (error) {
+    console.error("Error creating memory:", error);
+    return c.json(
+      {
+        status: "error",
+        error: error instanceof Error ? error.message : "Unknown error",
+      },
+      500
+    );
+  }
+});
+
+/**
+ * PATCH /api/memory/personal/:id - Update a personal memory
+ */
+memory.patch("/memory/personal/:id", authJwt(), async (c) => {
+  const userId = c.get("userId");
+  const id = c.req.param("id");
+  const body = await c.req.json().catch(() => ({}));
+
+  const { content, category, importance, tags, confidence } = body;
+
+  try {
+    const supabase = createClient(
+      c.env.SUPABASE_URL,
+      c.env.SUPABASE_SERVICE_ROLE_KEY,
+      { auth: { persistSession: false } }
+    );
+
+    // Verify ownership
+    const { data: existing, error: fetchErr } = await supabase
+      .from("personal_memory")
+      .select("id, user_id")
+      .eq("id", id)
+      .single();
+
+    if (fetchErr || !existing || existing.user_id !== userId) {
+      return c.json({ status: "error", error: "Not found" }, 404);
+    }
+
+    // Build update object
+    const updates: any = {
+      updated_at: new Date().toISOString(),
+    };
+
+    if (content !== undefined) {
+      updates.content = content;
+      // Regenerate embedding if content changed
+      const embeddingResponse = await generateEmbedding(c.env, content);
+      updates.embedding = JSON.stringify(embeddingResponse.embedding); // Store as JSON string
+    }
+    if (category !== undefined) updates.category = category;
+    if (importance !== undefined) updates.importance = importance;
+    if (tags !== undefined) updates.tags = tags;
+    if (confidence !== undefined) updates.confidence = confidence;
+
+    const { data, error } = await supabase
+      .from("personal_memory")
+      .update(updates)
+      .eq("id", id)
+      .select()
+      .single();
+
+    if (error) {
+      throw error;
+    }
+
+    await logEvent(c.env, userId, "memory_updated", {
+      memory_id: id,
+      fields_updated: Object.keys(updates),
+    });
+
+    return c.json({ status: "success", memory: data });
+  } catch (error) {
+    console.error("Error updating memory:", error);
+    return c.json(
+      {
+        status: "error",
+        error: error instanceof Error ? error.message : "Unknown error",
+      },
+      500
+    );
+  }
+});
+
+/**
+ * POST /api/memory/search - Semantic search across memories
+ */
+memory.post("/memory/search", authJwt(), async (c) => {
+  const userId = c.get("userId");
+  const body = await c.req.json().catch(() => ({}));
+
+  const { query, limit, threshold, categories, memory_types, min_importance } =
+    body;
+
+  if (!query || typeof query !== "string" || query.trim().length < 1) {
+    return c.json({ status: "error", error: "query field required" }, 400);
+  }
+
+  try {
+    const supabase = createClient(
+      c.env.SUPABASE_URL,
+      c.env.SUPABASE_SERVICE_ROLE_KEY,
+      { auth: { persistSession: false } }
+    );
+
+    // Generate embedding for query
+    const embeddingResponse = await generateEmbedding(c.env, query);
+
+    // Use the database function for semantic search
+    const { data, error } = await supabase.rpc(
+      "get_relevant_memories_for_task",
+      {
+        p_user_id: userId,
+        query_embedding: JSON.stringify(embeddingResponse.embedding), // Convert array to JSON string
+        p_categories: categories || null,
+        p_min_importance: min_importance || 1,
+        similarity_threshold: threshold || 0.7,
+        max_results: Math.min(limit || 10, 50),
+      }
+    );
+
+    if (error) {
+      throw error;
+    }
+
+    // Format results
+    const results = (data || []).map((item: any) => ({
+      memory: {
+        id: item.memory_id,
+        content: item.content,
+        memory_type: item.memory_type,
+        category: item.category,
+        importance: item.importance,
+        tags: item.tags,
+        last_seen: item.last_seen,
+      },
+      similarity: item.similarity,
+    }));
+
+    await logEvent(c.env, userId, "memory_search", {
+      query: query.substring(0, 100),
+      results_count: results.length,
+    });
+
+    return c.json({ status: "success", results });
+  } catch (error) {
+    console.error("Error searching memories:", error);
+    return c.json(
+      {
+        status: "error",
+        error: error instanceof Error ? error.message : "Unknown error",
+      },
+      500
+    );
+  }
 });

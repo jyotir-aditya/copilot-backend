@@ -1372,7 +1372,100 @@ JSON:`;
       if (seen) continue; // already processed identical
     }
     try {
-      await savePersonalMemory(env, userId, cand.content, cand.category);
+      // Infer memory_type based on content and category
+      let memoryType:
+        | "fact"
+        | "preference"
+        | "skill"
+        | "code_snippet"
+        | "website_preference"
+        | undefined;
+      const contentLower = cand.content.toLowerCase();
+
+      if (cand.category === "preference") {
+        // Check if it's a website/app preference
+        if (
+          /\b(website|site|app|platform|service|tool)\b/i.test(contentLower) ||
+          /\b(netflix|amazon|youtube|google|github|stackoverflow|reddit)\b/i.test(
+            contentLower
+          ) ||
+          /\bprefer .+ for\b/i.test(contentLower)
+        ) {
+          memoryType = "website_preference";
+        } else {
+          memoryType = "preference";
+        }
+      } else if (cand.category === "fact") {
+        if (
+          /\b(code|programming|develop|build|function|class|API)\b/i.test(
+            contentLower
+          )
+        ) {
+          memoryType = "code_snippet";
+        } else if (
+          /\b(know|expert|skilled|experienced)\b/i.test(contentLower)
+        ) {
+          memoryType = "skill";
+        } else {
+          memoryType = "fact";
+        }
+      }
+
+      // Infer importance based on confidence and category
+      const importance = Math.max(
+        5,
+        Math.min(10, Math.round((cand.confidence || 0.8) * 10))
+      );
+
+      // Extract tags from content (simple keyword extraction)
+      const tags: string[] = [];
+      const techKeywords = [
+        "javascript",
+        "typescript",
+        "python",
+        "react",
+        "nextjs",
+        "nodejs",
+        "java",
+        "golang",
+      ];
+      const preferenceKeywords = [
+        "movies",
+        "shopping",
+        "music",
+        "food",
+        "sports",
+        "travel",
+        "gaming",
+      ];
+      const allKeywords = [...techKeywords, ...preferenceKeywords];
+
+      for (const keyword of allKeywords) {
+        if (new RegExp(`\\b${keyword}\\b`, "i").test(contentLower)) {
+          tags.push(keyword.toLowerCase());
+        }
+      }
+
+      // Detect website mentions and extract URLs
+      let relatedUrl: string | undefined;
+      const urlMatch = contentLower.match(
+        /\b(netflix|amazon|youtube|google|github|stackoverflow|reddit|twitter|linkedin)\b/i
+      );
+      if (urlMatch) {
+        const domain = urlMatch[0].toLowerCase();
+        relatedUrl = `https://${domain}.com`;
+        if (!tags.includes(domain)) tags.push(domain);
+      }
+
+      await savePersonalMemory(env, userId, cand.content, cand.category, {
+        memory_type: memoryType,
+        source: cand.sourceMatched ? "user_input" : "conversation",
+        importance,
+        tags: tags.length > 0 ? tags : undefined,
+        related_thread_id: threadId,
+        related_url: relatedUrl,
+        confidence: cand.confidence || 0.8,
+      });
       saved += 1;
       if (kv) {
         await kv.put(`mem:seen:${userId}:${hash}`, "1", {

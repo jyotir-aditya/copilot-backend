@@ -1097,13 +1097,29 @@ export async function retrieveContext(
 }
 
 /**
- * Save personal memory fact
+ * Save personal memory fact (enhanced for agent mode)
  */
 export async function savePersonalMemory(
   env: CloudflareBindings,
   userId: string,
   content: string,
-  category: "preference" | "fact" | "habit" | "note"
+  category: "preference" | "fact" | "habit" | "note",
+  options?: {
+    memory_type?:
+      | "fact"
+      | "preference"
+      | "skill"
+      | "code_snippet"
+      | "travel_data"
+      | "contact_info"
+      | "website_preference";
+    source?: string;
+    importance?: number;
+    tags?: string[];
+    related_thread_id?: string;
+    related_url?: string;
+    confidence?: number;
+  }
 ): Promise<PersonalMemory> {
   const supabase = createClient(
     env.SUPABASE_URL,
@@ -1181,14 +1197,27 @@ export async function savePersonalMemory(
 
       const similarity = cosineSimilarity(embedding, existingEmbedding);
       if (similarity > 0.9) {
-        // Update existing memory
+        // Update existing memory with new columns if provided
+        const updateData: any = {
+          content,
+          last_seen: new Date().toISOString(),
+          embedding: JSON.stringify(embedding),
+        };
+
+        // Update agent mode fields if provided
+        if (options?.memory_type) updateData.memory_type = options.memory_type;
+        if (options?.importance !== undefined)
+          updateData.importance = options.importance;
+        if (options?.tags) updateData.tags = options.tags;
+        if (options?.confidence !== undefined)
+          updateData.confidence = options.confidence;
+        if (options?.related_thread_id)
+          updateData.related_thread_id = options.related_thread_id;
+        if (options?.related_url) updateData.related_url = options.related_url;
+
         const { data: updated, error } = await supabase
           .from("personal_memory")
-          .update({
-            content,
-            last_seen: new Date().toISOString(),
-            embedding: JSON.stringify(embedding),
-          })
+          .update(updateData)
           .eq("id", memory.id)
           .select()
           .single();
@@ -1201,15 +1230,25 @@ export async function savePersonalMemory(
     }
   }
 
-  // Create new memory
+  // Create new memory with agent mode columns
+  const insertData: any = {
+    user_id: userId,
+    content,
+    category,
+    embedding: JSON.stringify(embedding),
+    // Agent mode enhancements
+    memory_type: options?.memory_type || "fact",
+    source: options?.source || "conversation",
+    importance: options?.importance || 5,
+    confidence: options?.confidence || 0.8,
+    tags: options?.tags || null,
+    related_thread_id: options?.related_thread_id || null,
+    related_url: options?.related_url || null,
+  };
+
   const { data, error } = await supabase
     .from("personal_memory")
-    .insert({
-      user_id: userId,
-      content,
-      category,
-      embedding: JSON.stringify(embedding),
-    })
+    .insert(insertData)
     .select()
     .single();
 

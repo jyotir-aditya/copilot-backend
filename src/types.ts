@@ -155,6 +155,141 @@ export interface PersonalMemory {
   embedding: number[];
   first_seen: string;
   last_seen: string;
+  // Enhanced fields for agent mode
+  memory_type?:
+    | "fact"
+    | "preference"
+    | "skill"
+    | "code_snippet"
+    | "travel_data"
+    | "contact_info"
+    | "website_preference";
+  source?: string;
+  confidence?: number;
+  importance?: number;
+  related_thread_id?: string;
+  related_url?: string;
+  tags?: string[];
+  expires_at?: string;
+  version?: number;
+  replaced_by?: string;
+  updated_at?: string;
+}
+
+// Agent Mode Types
+export interface UserPreferences {
+  id: string;
+  user_id: string;
+  full_name?: string;
+  email?: string;
+  phone?: string;
+  address?: {
+    street?: string;
+    city?: string;
+    state?: string;
+    zip?: string;
+    country?: string;
+  };
+  date_of_birth?: string;
+  travel_preferences?: {
+    preferred_airline?: string;
+    seat_preference?: string;
+    meal_preference?: string;
+    frequent_destinations?: string[];
+  };
+  work_info?: {
+    company?: string;
+    position?: string;
+    linkedin_url?: string;
+  };
+  coding_preferences?: {
+    preferred_languages?: string[];
+    code_style?: string;
+    github_username?: string;
+  };
+  agent_preferences?: {
+    auto_execute?: boolean;
+    confirm_sensitive?: boolean;
+    max_steps?: number;
+  };
+  website_preferences?: {
+    [activity: string]: string; // e.g., { movies: "netflix.com", shopping: "amazon.com" }
+  };
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AgentStep {
+  step: number;
+  action: string;
+  reasoning: string;
+  tool?: string;
+  parameters?: Record<string, any>;
+  requiresConfirmation?: boolean;
+}
+
+export interface AgentPlan {
+  steps: AgentStep[];
+  reasoning: string;
+  estimatedDuration?: number;
+  requiresConfirmation?: boolean;
+  userContextUsed: string[]; // Which memories/preferences were used
+}
+
+export interface BrowserContext {
+  url: string;
+  title: string;
+  tabId?: number;
+  pageType?: string;
+}
+
+export interface AgentExecution {
+  id: string;
+  user_id: string;
+  thread_id?: string;
+  task: string;
+  plan: AgentPlan;
+  status: "planning" | "executing" | "completed" | "failed" | "cancelled";
+  browser_context?: BrowserContext;
+  thread_context?: {
+    messages_count?: number;
+    pages_count?: number;
+    selections_count?: number;
+  };
+  user_context?: {
+    memories_used?: string[];
+    preferences_used?: string[];
+  };
+  steps_completed: number;
+  steps_failed: number;
+  execution_history?: Array<{
+    step: number;
+    result?: any;
+    durationMs?: number;
+    error?: string;
+  }>;
+  error_message?: string;
+  started_at: string;
+  completed_at?: string;
+  duration_ms?: number;
+  llm_model?: string;
+  llm_tokens_used?: number;
+  llm_cost?: number;
+  created_at: string;
+}
+
+export interface AgentPlanRequest {
+  task: string;
+  threadId?: string;
+  maxSteps?: number;
+  browserContext?: BrowserContext;
+}
+
+export interface AgentPlanResponse {
+  success: boolean;
+  execution_id: string;
+  plan: AgentPlan;
+  error?: string;
 }
 
 export interface RetrievalContext {

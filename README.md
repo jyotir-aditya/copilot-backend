@@ -5,14 +5,100 @@ npm run dev
 
 # AI Browser Backend (Hono + Cloudflare Workers)
 
-Clean Hono backend for AI chat with Supabase auth and Google Gemini.
+Advanced backend for AI chat with memory system, RAG capabilities, and **agent mode** for personalized browser automation.
 
-## Endpoints
+## Features
 
-- POST `/api/chat` — JSON response
-- POST `/api/chat/stream` — SSE streaming
+- 🤖 **Agent Mode** - Personalized task automation with LLM planning
+- 💾 **Memory System** - Store and retrieve user preferences, facts, and context
+- 🔍 **RAG (Retrieval Augmented Generation)** - Semantic search across pages and memories
+- 🔐 **Supabase Auth** - JWT-based authentication
+- 🧠 **Multiple LLM Support** - Gemini, OpenAI, and more
+- 📊 **Analytics** - Track agent executions and memory usage
+- ⚡ **Cloudflare Workers** - Serverless, edge-deployed
+
+## Quick Start
+
+```bash
+npm install
+npm run dev
+```
+
+## Core Endpoints
+
+### Chat
+
+- `POST /api/chat` — JSON response
+- `POST /api/chat/stream` — SSE streaming
+
+### Memory & RAG
+
+- `POST /api/query` — Query with memory and page context
+- `POST /api/query/stream` — Streaming query
+- `GET /api/memory/personal` — List memories
+- `POST /api/memory/search` — Semantic memory search
+- `POST /api/memory/extract` — Extract memories from text
+
+### Agent Mode 🤖
+
+- `GET/PATCH /api/agent/preferences` — Manage user preferences
+- `POST /api/agent/plan` — Generate personalized task plans
+- `PATCH /api/agent/execution/:id` — Update execution status
+- `GET /api/agent/analytics` — View execution analytics
+- `GET /api/agent/executions` — List execution history
+
+### Threads
+
+- `GET /api/threads` — List user threads
+- `DELETE /api/threads/:id` — Archive thread
+- `POST /api/threads/:id/restore` — Restore archived thread
 
 Auth: `Authorization: Bearer <supabase_access_token>`
+
+## Agent Mode Overview
+
+Agent Mode enables personalized browser automation by leveraging:
+
+1. **User Preferences** - Store profile data, work info, website preferences
+2. **Memory System** - Remember user's facts, preferences, and habits
+3. **LLM Planning** - Generate context-aware task plans
+4. **Execution Tracking** - Monitor success rates, costs, and performance
+
+### Example: "Help me watch a movie"
+
+With stored preference `website_preferences.movies = "netflix.com"`:
+
+```typescript
+const result = await fetch('/api/agent/plan', {
+  method: 'POST',
+  body: JSON.stringify({
+    task: 'Help me watch a movie'
+  })
+});
+
+// Returns:
+{
+  "plan": {
+    "steps": [
+      {
+        "step": 1,
+        "action": "Navigate to Netflix (user's preferred site)",
+        "tool": "navigate",
+        "parameters": { "url": "https://netflix.com" }
+      }
+    ],
+    "userContextUsed": ["website_preferences.movies"]
+  }
+}
+```
+
+### Documentation
+
+- 📘 **[Agent Mode Guide](docs/AGENT_MODE.md)** - Complete backend implementation
+- 🔗 **[Memory Integration](docs/MEMORY_AGENT_INTEGRATION.md)** - How memory system works with agent mode
+- 🎨 **[Frontend Integration](docs/AGENT_FRONTEND_INTEGRATION.md)** - UI examples and code
+- 📚 **[API Reference](docs/AGENT_API_REFERENCE.md)** - Endpoint documentation
+- 📝 **[Summary](docs/AGENT_SUMMARY.md)** - Quick overview
 
 ## Environment variables
 

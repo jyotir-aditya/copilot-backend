@@ -2,6 +2,9 @@ import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { chat } from "./routes/chat";
 import { memory } from "./routes/memory";
+import replan from "./routes/replan";
+import planV2 from "./routes/planV2";
+import { intelligentAgent } from "./routes/intelligentAgent";
 import { supabaseAuth } from "./middleware/auth";
 import type { CloudflareBindings } from "./types";
 import { core } from "./routes/core";
@@ -25,7 +28,7 @@ app.use(
   cors({
     origin: ["chrome-extension://*", "*"],
     allowHeaders: ["Content-Type", "Authorization"],
-    allowMethods: ["POST", "GET", "OPTIONS"],
+    allowMethods: ["POST", "GET", "OPTIONS", "PATCH", "DELETE"],
   })
 );
 
@@ -70,6 +73,17 @@ app.route("/api", core);
 
 // Memory & RAG routes (with JWT auth middleware)
 app.route("/api", memory);
+// Intelligent agent routes (visual tools, verification, planning)
+app.route("/api/agent", intelligentAgent);
+
+// Self-healing replan route (with JWT auth middleware)
+app.route("/api/agent/replan", replan);
+
+// V2 Lightweight planning route (with JWT auth middleware) - separate path to avoid conflicts
+app.route("/api/v2/agent/plan", planV2);
+
+// Note: /api/agent/find-element is handled by intelligentAgent routes above
+// The findElement.ts module is kept for reference but not actively used
 
 // Local/dev manual maintenance trigger (NOT for production exposure)
 app.post("/internal/maintenance/run", async (c) => {
