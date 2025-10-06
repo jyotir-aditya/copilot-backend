@@ -13,11 +13,24 @@ import type { CloudflareBindings } from "../types";
 import { authJwt, AuthedVariables } from "../middleware/auth_jwt";
 import { getGeminiModel } from "../services/gemini";
 import { z } from "zod";
+import {
+  getUserPlan,
+  getTodayUsageKV,
+  bumpTodayUsageKV,
+} from "../services/limits";
+import { logEvent, logUsage } from "../services/logging";
+import { getOrCreateThread } from "../services/memory";
+import { createClient } from "@supabase/supabase-js";
 
 export const intelligentAgent = new Hono<{
   Bindings: CloudflareBindings;
   Variables: AuthedVariables;
 }>();
+
+// Helper function to estimate tokens (simple approximation)
+function estimateTokens(text: string): number {
+  return Math.ceil(text.length / 4);
+}
 
 // Schemas
 const VisualClickSchema = z.object({
@@ -54,6 +67,7 @@ const VerificationSchema = z.object({
 const ExecutionPlanSchema = z.object({
   task: z.string(),
   browserState: z.string(),
+  threadId: z.string().optional(), // Add threadId for tracking
   executionHistory: z.string().optional(),
   metrics: z
     .object({
@@ -587,7 +601,7 @@ Return JSON:
 
 /**
  * POST /api/agent/execution-plan - Generate execution plan using LLM
- * Mirrors BrowserOS-agent's planner
+ * agent's planner with full tracking
  */
 intelligentAgent.post("/execution-plan", authJwt(), async (c) => {
   const userId = c.get("userId");
@@ -605,7 +619,56 @@ intelligentAgent.post("/execution-plan", authJwt(), async (c) => {
     );
   }
 
-  const { task, browserState, executionHistory, metrics } = parseResult.data;
+  const { task, browserState, threadId, executionHistory, metrics } =
+    parseResult.data;
+  const requestStart = Date.now();
+
+  // Estimate tokens for the request
+  const promptTokens = estimateTokens(
+    task + browserState + (executionHistory || "")
+  );
+
+  // Check usage limits (similar to memory.ts)
+  const [plan, todayUsage] = await Promise.all([
+    getUserPlan(c.env, userId),
+    getTodayUsageKV(c.env, userId),
+  ]);
+
+  if (todayUsage.requests >= plan.daily_requests) {
+    await logEvent(c.env, userId, "agent_limit_exceeded", {
+      reason: "daily_requests",
+      requests: todayUsage.requests,
+    });
+    return c.json(
+      {
+        success: false,
+        error: "Daily request limit exceeded",
+        code: "RATE_LIMIT",
+      },
+      429
+    );
+  }
+
+  // Get or create thread
+  let currentThreadId = threadId;
+  if (!currentThreadId) {
+    const timestamp = Date.now();
+    const randomStr = Math.random().toString(36).substring(2, 15);
+    currentThreadId = `agent_${timestamp}_${randomStr}`;
+  }
+
+  // Create thread if doesn't exist with task as title and mode="agent"
+  // Truncate task to 100 chars for thread title
+  const threadTitle = task.length > 100 ? task.substring(0, 97) + "..." : task;
+  await getOrCreateThread(c.env, currentThreadId, userId, threadTitle, "agent");
+
+  // Create agent execution record
+  const executionId = crypto.randomUUID();
+  const supabase = createClient(
+    c.env.SUPABASE_URL,
+    c.env.SUPABASE_SERVICE_ROLE_KEY,
+    { auth: { persistSession: false } }
+  );
 
   try {
     const model = getGeminiModel(c.env, "gemini-2.0-flash-exp");
@@ -927,12 +990,75 @@ Return JSON:
   "finalAnswer": "complete answer if task done, empty otherwise"
 }`;
 
+    // Insert agent execution record (status: planning)
+    const { error: insertError } = await supabase
+      .from("agent_executions")
+      .insert({
+        id: executionId,
+        user_id: userId,
+        thread_id: currentThreadId,
+        task: task,
+        plan: {}, // Empty plan initially
+        status: "planning",
+        llm_model: "gemini-2.0-flash-exp",
+        started_at: new Date().toISOString(),
+      });
+
+    if (insertError) {
+      console.error("Failed to insert agent execution:", insertError);
+      await logEvent(c.env, userId, "agent_execution_insert_failed", {
+        error: insertError.message,
+      });
+    }
+
     const result = await model.generateContent(prompt);
     const response = result.response;
     const text = response.text();
 
+    // Calculate tokens
+    const completionTokens = estimateTokens(text);
+    const totalTokens = promptTokens + completionTokens;
+
+    // Check per-request cap
+    if (totalTokens > plan.max_tokens_per_request) {
+      await logEvent(c.env, userId, "agent_limit_exceeded", {
+        reason: "max_tokens_per_request",
+        tokens: totalTokens,
+        cap: plan.max_tokens_per_request,
+      });
+
+      // Update execution record as failed
+      await supabase
+        .from("agent_executions")
+        .update({
+          status: "failed",
+          error_message: "Token limit exceeded",
+          updated_at: new Date().toISOString(),
+        })
+        .eq("id", executionId);
+
+      return c.json(
+        {
+          success: false,
+          error: "Request token limit exceeded",
+          code: "TOKEN_LIMIT",
+        },
+        429
+      );
+    }
+
     const jsonMatch = text.match(/\{[\s\S]*\}/);
     if (!jsonMatch) {
+      // Update execution as failed
+      await supabase
+        .from("agent_executions")
+        .update({
+          status: "failed",
+          error_message: "Failed to parse LLM response",
+          updated_at: new Date().toISOString(),
+        })
+        .eq("id", executionId);
+
       return c.json(
         { success: false, error: "Failed to parse LLM response" },
         500
@@ -941,12 +1067,66 @@ Return JSON:
 
     const parsed = JSON.parse(jsonMatch[0]);
 
+    // Update execution with plan and token usage
+    await supabase
+      .from("agent_executions")
+      .update({
+        status: "executing",
+        plan: parsed,
+        llm_tokens_used: totalTokens,
+      })
+      .eq("id", executionId);
+
+    // Bump usage counters
+    await bumpTodayUsageKV(c.env, userId, {
+      requests: 1,
+      tokens: totalTokens,
+    });
+
+    // Log usage
+    await logUsage(
+      c.env,
+      userId,
+      "google",
+      "gemini-2.0-flash-exp",
+      promptTokens,
+      completionTokens
+    );
+
+    await logEvent(c.env, userId, "agent_execution_plan_generated", {
+      execution_id: executionId,
+      thread_id: currentThreadId,
+      task: task.substring(0, 100), // Log first 100 chars
+      actions_count: parsed.actions?.length || 0,
+      tokens: totalTokens,
+      latency_ms: Date.now() - requestStart,
+    });
+
     return c.json({
       success: true,
       plan: parsed,
+      executionId,
+      threadId: currentThreadId,
+      tokensUsed: totalTokens,
     });
   } catch (error: any) {
     console.error("Execution plan error:", error);
+
+    // Update execution as failed
+    await supabase
+      .from("agent_executions")
+      .update({
+        status: "failed",
+        error_message: error.message,
+        updated_at: new Date().toISOString(),
+      })
+      .eq("id", executionId);
+
+    await logEvent(c.env, userId, "agent_execution_plan_failed", {
+      execution_id: executionId,
+      error: error.message,
+    });
+
     return c.json({ success: false, error: error.message }, 500);
   }
 });
@@ -1027,6 +1207,164 @@ intelligentAgent.post("/execute-tools", authJwt(), async (c) => {
     });
   } catch (error: any) {
     console.error("Execute tools error:", error);
+    return c.json({ success: false, error: error.message }, 500);
+  }
+});
+
+/**
+ * PUT /api/agent/execution/:executionId - Update execution status and results
+ * Called when agent completes, fails, or updates progress
+ */
+intelligentAgent.put("/execution/:executionId", authJwt(), async (c) => {
+  const userId = c.get("userId");
+  const executionId = c.req.param("executionId");
+  const body = await c.req.json().catch(() => ({}));
+
+  const UpdateExecutionSchema = z.object({
+    status: z.enum([
+      "planning",
+      "executing",
+      "completed",
+      "failed",
+      "cancelled",
+    ]),
+    errorMessage: z.string().optional(),
+    stepsCompleted: z.number().optional(),
+    stepsFailed: z.number().optional(),
+  });
+
+  const parseResult = UpdateExecutionSchema.safeParse(body);
+  if (!parseResult.success) {
+    return c.json(
+      {
+        success: false,
+        error: "Invalid request",
+        details: parseResult.error.issues,
+      },
+      400
+    );
+  }
+
+  const { status, errorMessage, stepsCompleted, stepsFailed } =
+    parseResult.data;
+
+  try {
+    const supabase = createClient(
+      c.env.SUPABASE_URL,
+      c.env.SUPABASE_SERVICE_ROLE_KEY,
+      { auth: { persistSession: false } }
+    );
+
+    // Verify execution belongs to user
+    const { data: execution, error: fetchError } = await supabase
+      .from("agent_executions")
+      .select("user_id")
+      .eq("id", executionId)
+      .single();
+
+    if (fetchError || !execution) {
+      return c.json({ success: false, error: "Execution not found" }, 404);
+    }
+
+    if (execution.user_id !== userId) {
+      return c.json({ success: false, error: "Unauthorized" }, 403);
+    }
+
+    // Update execution
+    const updateData: any = {
+      status,
+    };
+
+    if (errorMessage) updateData.error_message = errorMessage;
+    if (stepsCompleted !== undefined)
+      updateData.steps_completed = stepsCompleted;
+    if (stepsFailed !== undefined) updateData.steps_failed = stepsFailed;
+
+    if (
+      status === "completed" ||
+      status === "failed" ||
+      status === "cancelled"
+    ) {
+      updateData.completed_at = new Date().toISOString();
+      // Calculate duration if started_at exists
+      const { data: execution } = await supabase
+        .from("agent_executions")
+        .select("started_at")
+        .eq("id", executionId)
+        .single();
+
+      if (execution?.started_at) {
+        const startTime = new Date(execution.started_at).getTime();
+        const endTime = new Date().getTime();
+        updateData.duration_ms = endTime - startTime;
+      }
+    }
+
+    const { error: updateError } = await supabase
+      .from("agent_executions")
+      .update(updateData)
+      .eq("id", executionId);
+
+    if (updateError) {
+      console.error("Failed to update execution:", updateError);
+      return c.json(
+        { success: false, error: "Failed to update execution" },
+        500
+      );
+    }
+
+    await logEvent(c.env, userId, "agent_execution_updated", {
+      execution_id: executionId,
+      status,
+      steps_completed: stepsCompleted,
+    });
+
+    return c.json({ success: true });
+  } catch (error: any) {
+    console.error("Update execution error:", error);
+    return c.json({ success: false, error: error.message }, 500);
+  }
+});
+
+/**
+ * GET /api/agent/executions - Get execution history for a thread
+ */
+intelligentAgent.get("/executions", authJwt(), async (c) => {
+  const userId = c.get("userId");
+  const threadId = c.req.query("threadId");
+
+  if (!threadId) {
+    return c.json({ success: false, error: "threadId is required" }, 400);
+  }
+
+  try {
+    const supabase = createClient(
+      c.env.SUPABASE_URL,
+      c.env.SUPABASE_SERVICE_ROLE_KEY,
+      { auth: { persistSession: false } }
+    );
+
+    const { data: executions, error } = await supabase
+      .from("agent_executions")
+      .select("*")
+      .eq("user_id", userId)
+      .eq("thread_id", threadId)
+      .order("created_at", { ascending: true });
+
+    if (error) {
+      console.error("Failed to fetch executions:", error);
+      return c.json(
+        { success: false, error: "Failed to fetch executions" },
+        500
+      );
+    }
+
+    return c.json({
+      success: true,
+      executions: executions || [],
+    });
+  } catch (error: any) {
+    console.error("Fetch executions error:", error);
     return c.json({ success: false, error: error.message }, 500);
   }
 });

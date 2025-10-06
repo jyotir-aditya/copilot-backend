@@ -104,8 +104,10 @@ export interface Thread {
   id: string;
   user_id: string;
   title?: string;
+  mode: "ask" | "agent";
   created_at: string;
   last_active_at: string;
+  archived_at?: string | null;
 }
 
 export interface Interaction {

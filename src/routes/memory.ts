@@ -1111,20 +1111,68 @@ memory.post("/threads/:threadId/history", authJwt(), async (c) => {
   }
 
   try {
-    const interactions = await getThreadHistory(c.env, threadId, userId);
+    // Get thread info to determine mode
+    const thread = await getThread(c.env, threadId, userId);
+    if (!thread) {
+      return c.json({ status: "error", error: "Thread not found" }, 404);
+    }
 
-    const formattedMessages = interactions.map((interaction) => ({
-      id: interaction.id,
-      role: interaction.role,
-      content: interaction.content,
-      timestamp: interaction.created_at,
-    }));
+    // Fetch data based on thread mode
+    if (thread.mode === "agent") {
+      // Fetch agent executions for agent mode threads
+      const supabase = createClient(
+        c.env.SUPABASE_URL,
+        c.env.SUPABASE_SERVICE_ROLE_KEY,
+        { auth: { persistSession: false } }
+      );
 
-    return c.json({
-      status: "success",
-      threadId,
-      interactions: formattedMessages,
-    });
+      const { data: executions, error } = await supabase
+        .from("agent_executions")
+        .select("*")
+        .eq("thread_id", threadId)
+        .eq("user_id", userId)
+        .order("started_at", { ascending: true });
+
+      if (error) {
+        throw new Error(`Failed to fetch agent executions: ${error.message}`);
+      }
+
+      return c.json({
+        status: "success",
+        thread: {
+          id: thread.id,
+          title: thread.title,
+          mode: thread.mode,
+          created_at: thread.created_at,
+          last_active_at: thread.last_active_at,
+        },
+        executions: executions || [],
+        interactions: [],
+      });
+    } else {
+      // Fetch interactions for ask mode threads
+      const interactions = await getThreadHistory(c.env, threadId, userId);
+
+      const formattedMessages = interactions.map((interaction) => ({
+        id: interaction.id,
+        role: interaction.role,
+        content: interaction.content,
+        timestamp: interaction.created_at,
+      }));
+
+      return c.json({
+        status: "success",
+        thread: {
+          id: thread.id,
+          title: thread.title,
+          mode: thread.mode,
+          created_at: thread.created_at,
+          last_active_at: thread.last_active_at,
+        },
+        executions: [],
+        interactions: formattedMessages,
+      });
+    }
   } catch (error) {
     console.error("Failed to get thread history:", error);
     await logEvent(c.env, userId, "thread_history_error", {
@@ -1145,8 +1193,12 @@ memory.post("/threads/:threadId/history", authJwt(), async (c) => {
 // GET /api/threads - list active (non-archived) threads
 memory.get("/threads", authJwt(), async (c) => {
   const userId = c.get("userId");
+  const mode = c.req.query("mode") as "ask" | "agent" | undefined;
+  const limitParam = c.req.query("limit");
+  const limit = limitParam ? parseInt(limitParam, 10) : 100;
+
   try {
-    const threads = await listActiveThreads(c.env, userId, 100);
+    const threads = await listActiveThreads(c.env, userId, limit, mode);
     return c.json({ status: "success", threads });
   } catch (error) {
     console.log("Error listing active threads:", error);

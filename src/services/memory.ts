@@ -143,20 +143,30 @@ export interface RetrievalOptions {
 export async function listActiveThreads(
   env: CloudflareBindings,
   userId: string,
-  limit: number = 50
+  limit: number = 50,
+  mode?: "ask" | "agent"
 ): Promise<Thread[]> {
   const supabase = createClient(
     env.SUPABASE_URL,
     env.SUPABASE_SERVICE_ROLE_KEY,
     { auth: { persistSession: false } }
   );
-  const { data, error } = await supabase
+
+  let query = supabase
     .from("threads")
     .select("*")
     .eq("user_id", userId)
-    .is("archived_at", null)
+    .is("archived_at", null);
+
+  // Filter by mode if specified
+  if (mode) {
+    query = query.eq("mode", mode);
+  }
+
+  const { data, error } = await query
     .order("last_active_at", { ascending: false })
     .limit(limit);
+
   if (error) throw new Error(`Failed to list threads: ${error.message}`);
   return (data || []) as Thread[];
 }
@@ -317,7 +327,9 @@ export async function createThread(
 export async function getOrCreateThread(
   env: CloudflareBindings,
   threadId: string,
-  userId: string
+  userId: string,
+  title?: string,
+  mode: "ask" | "agent" = "ask"
 ): Promise<Thread> {
   const supabase = createClient(
     env.SUPABASE_URL,
@@ -339,12 +351,17 @@ export async function getOrCreateThread(
   if (error && error.code !== "PGRST116") {
     throw new Error(`Failed to get thread: ${error.message}`);
   }
+
+  // Generate a meaningful title if not provided
+  const threadTitle = title || `Thread ${threadId.split("_").slice(-1)[0]}`;
+
   const { data: created, error: createErr } = await supabase
     .from("threads")
     .insert({
       id: threadId,
       user_id: userId,
-      title: `Thread ${threadId.split("_").slice(-1)[0]}`,
+      title: threadTitle,
+      mode: mode,
     })
     .select()
     .single();
